@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""PICZA先生 (picza-sensei): talk to a Roland LPX-250 directly, without Dr.PICZA3.
+
+This is the core that the MCP server will wrap. It replays the command
+sequence Dr.PICZA3 uses for a rotary scan (taken from captures/), receives
+the data packets, checks them and writes a point cloud.
+
+  py -3.12 tools/picza_sensei.py status --port COM9
+  py -3.12 tools/picza_sensei.py scan   --port COM9 --height 632 --pitch 5 5
+
+Units (from the captures): height and z pitch in 0.2 mm (1/127 in),
+angle in 0.2 deg (1800 per turn), radius in 1/1016 in.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import math
+import pathlib
+import struct
+import sys
+import time
+
+import serial
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from lpxlog import DEV2HOST, HOST2DEV, CaptureLog  # noqa: E402
+
+ESC = b"\x1b"
+NO_DATA = 32768          # radius value meaning "no laser return"
+PACKET = 128             # 63 big-endian u16 words + 1 checksum word
+HEADER_WORDS = 28        # first packet: 'MMMM' + 13 int32 settings
+RING_WORDS = 361         # start angle + 360 radius values (at 1 deg pitch)
+
+
+class LPXError(RuntimeError):
+    pass
+
+
+class LPX:
+    def __init__(self, port: str, log: CaptureLog | None = None):
+        self.log = log
+        self.p = serial.Serial(port, 9600, timeout=0.2, rtscts=True, dsrdtr=True,
+                               write_timeout=3)
+        time.sleep(0.2)
+        junk = self.p.read(65536)
+        if junk and self.log:
+            self.log.data(DEV2HOST, junk)
+
+    def close(self) -> None:
+        self.p.close()
+
+    # -- low level ---------------------------------------------------------
+    def _send(self, data: bytes) -> None:
+        self.p.write(data)
+        if self.log:
+            self.log.data(HOST2DEV, data)
+
+    def _read_until(self, end: bytes, timeout: float) -> bytes:
+        t0 = time.time(); buf = b""
+        while time.time() - t0 < timeout:
+            b = self.p.read(1)
+            if b:
+                buf += b
+                if buf.endswith(end):
+                    break
+        if buf and self.log:
+            self.log.data(DEV2HOST, buf)
+        return buf
+
+    def _read_n(self, n: int, timeout: float) -> bytes:
+        t0 = time.time(); buf = b""
+        while time.time() - t0 < timeout and len(buf) < n:
+            buf += self.p.read(n - len(buf))
+        if buf and self.log:
+            self.log.data(DEV2HOST, buf)
+        return buf
+
+    # -- protocol ----------------------------------------------------------
+    def query(self, cmd: bytes, timeout: float = 2.0) -> str:
+        """Send a query that answers with text ending in ';'."""
+        self._send(cmd)
+        r = self._read_until(b";", timeout)
+        if not r.endswith(b";"):
+            raise LPXError(f"no reply to {cmd!r} (got {r!r})")
+        return r[:-1].decode("ascii", "replace")
+
+    def status(self) -> int:
+        return int(self.query(ESC + b"S"))
+
+    def command(self, cmd: bytes) -> None:
+        """Send a command, then check ESC S like Dr.PICZA3 does."""
+        self._send(cmd)
+        st = self.status()
+        if st != 0:
+            raise LPXError(f"status {st} after {cmd!r}")
+
+    def set_baud(self, baud: int, packet: int, mode: int) -> None:
+        cmd = f"PC{mode},{packet},{baud};".encode()
+        old = self.p.baudrate
+        self._send(cmd)
+        self.p.flush()
+        # USB-serial chips keep bytes in their FIFO after flush(): wait for the
+        # command (plus a FIFO's worth) to leave at the old speed.
+        time.sleep((len(cmd) + 32) * 10 / old + 0.01)
+        self.p.baudrate = baud
+        if self.log:
+            self.log.write("baud", device_baud=baud, previous=old, cmd=cmd.decode())
+        st = self.status()
+        if st != 0:
+            raise LPXError(f"status {st} after switching to {baud}")
+
+    def recover(self) -> str:
+        """Find the scanner at 9600 or 115200 and leave it at 9600.
+
+        After an aborted scan the LPX-250 can stay at 115200 (even across a
+        power cycle, seen 2026-12-15). PC0,50,9600; sent at 115200 brings it back.
+        """
+        for baud in (9600, 115200):
+            self.p.baudrate = baud
+            time.sleep(0.05); self.p.read(65536)
+            try:
+                st = self.status()
+            except LPXError:
+                continue
+            if baud != 9600:
+                self.set_baud(9600, 50, 0)
+            return f"found at {baud} (status {st}), now 9600"
+        raise LPXError("scanner does not answer ESC S at 9600 or 115200")
+
+    def packet(self, timeout: float = 15.0) -> list[int]:
+        self._send(ESC + b"G")
+        pk = self._read_n(PACKET, timeout)
+        if len(pk) != PACKET:
+            raise LPXError(f"short packet: {len(pk)} bytes")
+        w = struct.unpack(">64H", pk)
+        if (sum(w[:63]) + w[63]) & 0xFFFF != 0xFFFF:
+            raise LPXError("packet checksum mismatch")
+        return list(w[:63])
+
+
+def rotary_scan(lpx: LPX, height: int, pitch_a: int, pitch_z: int,
+                progress=print) -> tuple[list[int], list[tuple[int, list[int]]]]:
+    """Run a rotary scan with Dr.PICZA3's sequence. Returns (header, rings)."""
+    progress(lpx.recover())
+    ident = lpx.query(b"F;")
+    if "LPX-250" not in ident:
+        raise LPXError(f"unexpected device: {ident!r}")
+    if lpx.status() != 0:
+        raise LPXError("scanner not ready (ESC S != 0)")
+    lpx.set_baud(115200, 128, 1)
+    try:
+        lpx.command(b"AC0;")
+        lpx.command(f"IW2,0,0,-1200,1800,{height},5120;".encode())
+        lpx.command(f"PT{pitch_a},{pitch_z};".encode())
+        lpx.command(b"SD1;")
+        if lpx.status() != 0:
+            raise LPXError("scanner not ready before BS")
+        lpx._send(b"BS;")
+        per_ring = 1800 // pitch_a
+        ring_words = per_ring + 1
+        n_rings = -(-height // pitch_z) + 1     # the scanner rounds the top up (632/5 -> 128 rings)
+        total = HEADER_WORDS + n_rings * ring_words
+        n_packets = -(-total // 63)
+        progress(f"scan started: {n_rings} rings x {per_ring} points, {n_packets} packets")
+        words: list[int] = []
+        t0 = time.time()
+        for i in range(n_packets):
+            words += lpx.packet()
+            if (i + 1) % 25 == 0 or i + 1 == n_packets:
+                el = time.time() - t0
+                progress(f"packet {i + 1}/{n_packets}  {el:.0f}s  "
+                         f"(~{el / (i + 1) * (n_packets - i - 1):.0f}s left)")
+        # wait for the scanner to finish (status 1 = busy)
+        for _ in range(100):
+            st = lpx.status()
+            if st != 1:
+                break
+            time.sleep(0.2)
+        progress(f"final status {st}")
+    finally:
+        lpx.set_baud(9600, 50, 0)
+    header = words[:HEADER_WORDS]
+    rings = []
+    data = words[HEADER_WORDS:]
+    for r in range(n_rings):
+        blk = data[r * ring_words:(r + 1) * ring_words]
+        if len(blk) == ring_words:
+            rings.append((blk[0], blk[1:]))
+    return header, rings
+
+
+def rings_to_points(rings, pitch_a: int, pitch_z: int):
+    pts = []
+    for i, (start, vals) in enumerate(rings):
+        z = i * pitch_z * 25.4 / 127
+        for k, v in enumerate(vals):
+            if v == 0 or v >= NO_DATA:
+                continue
+            th = math.radians((start + k * pitch_a) * 0.2)
+            r = v * 25.4 / 1016
+            pts.append((r * math.cos(th), r * math.sin(th), z))
+    return pts
+
+
+def write_ply(path: pathlib.Path, pts) -> None:
+    with open(path, "w") as f:
+        f.write("ply\nformat ascii 1.0\n"
+                f"element vertex {len(pts)}\nproperty float x\nproperty float y\n"
+                "property float z\nend_header\n")
+        for x, y, z in pts:
+            f.write(f"{x:.3f} {y:.3f} {z:.3f}\n")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("action", choices=["status", "scan"])
+    ap.add_argument("--port", default="COM9")
+    ap.add_argument("--height", type=int, default=632, help="top of scan, 0.2 mm units")
+    ap.add_argument("--pitch", type=int, nargs=2, default=[5, 5],
+                    metavar=("ANGLE", "Z"), help="0.2 deg and 0.2 mm units")
+    ap.add_argument("--outdir", default=str(pathlib.Path(__file__).resolve().parent.parent / "scans"))
+    a = ap.parse_args()
+
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    cap = pathlib.Path(__file__).resolve().parent.parent / "captures" / f"{stamp}_sensei_{a.action}.jsonl"
+    log = CaptureLog(cap)
+    lpx = LPX(a.port, log)
+    try:
+        if a.action == "status":
+            print("link  :", lpx.recover())
+            print("ident :", lpx.query(b"F;"))
+            print("status:", lpx.status())
+            return 0
+        if 1800 % a.pitch[0]:
+            ap.error("angle pitch must divide 1800")
+        header, rings = rotary_scan(lpx, a.height, a.pitch[0], a.pitch[1])
+        pts = rings_to_points(rings, *a.pitch)
+        out = pathlib.Path(a.outdir); out.mkdir(parents=True, exist_ok=True)
+        ply = out / f"{stamp}_rotary.ply"
+        write_ply(ply, pts)
+        print(f"header {header[:6]} ...  rings {len(rings)}  points {len(pts)}")
+        print(f"saved {ply}")
+        return 0
+    finally:
+        lpx.close()
+        log.write("close")
+        log.close()
+        print(f"log {cap}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
