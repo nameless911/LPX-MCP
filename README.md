@@ -1,6 +1,6 @@
 # LPX-MCP
 
-PICZA LPX-250 と Dr.PICZA3 のシリアル通信を記録・解析して、最終的に MCP サーバーから LPX-250 を動かすための作業フォルダ。
+PICZA LPX-250 と Dr.PICZA3 のシリアル通信を記録・解析して、最終的に MCP サーバー **picza-sensei**（PICZA先生）から LPX-250 を動かすための作業フォルダ。
 
 - 確認済み：Dr.PICZA3 の「環境設定」→ 通信ポートは **COM9**
 - 有力（LPXDrv.dll に埋め込まれた機種定義 `Name=NX-01` より）：**ComBaudRate=115200**、PacketSize=128、回転 1800 分割（0.2°）と平面の2モード、高さ方向 2032 @127dpi = 406.4mm（LPX-250 の仕様と一致）

@@ -90,9 +90,14 @@ def switch_baud(dev: serial.Serial, baud: int, cmd: bytes, delay: float,
         log.write("error", where="baud", msg=f"ignored unusual baud {baud} in {cmd!r}")
         print(f"[warn] ignored unusual baud {baud} in {cmd!r}", file=sys.stderr, flush=True)
         return
-    dev.flush()          # wait until the PC command has actually left COM9
-    time.sleep(delay)    # give the scanner a moment to switch
     old = dev.baudrate
+    dev.flush()          # wait until the PC command has left the driver
+    # USB-serial chips (CH340 etc.) still hold bytes in their own FIFO after
+    # flush() returns. Wait for the whole command (plus a FIFO's worth) to go
+    # out on the wire at the old speed, or its tail is sent at the new speed.
+    wire = (len(cmd) + 32) * 10 / old
+    time.sleep(wire + delay)
+    log.write("baud_wait", seconds=round(wire + delay, 4))
     if baud != old:
         dev.baudrate = baud
     log.write("baud", device_baud=baud, previous=old, cmd=cmd.decode("ascii"))
