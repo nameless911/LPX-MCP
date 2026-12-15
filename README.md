@@ -25,6 +25,22 @@ LPX-MCP/
   captures/           キャプチャの保存先
 ```
 
+## PICZA先生（MCP サーバー picza-sensei）
+
+Dr.PICZA3 も DLL も使わずに、LPX-250 と直接話す MCP サーバー。中身は `tools/picza_sensei.py`、MCP の入り口は `tools/picza_sensei_mcp.py`。
+
+道具：
+- `status(port)`：9600 / 115200 のどちらにいても見つけて 9600 に戻し、機種と状態を返す（0 = 待機、1 = 動作中、32 = スキャン終了）
+- `scan(height_mm, angle_pitch_deg, z_pitch_mm, port)`：回転スキャン。点群を `scans/` に PLY で保存し、やりとりを `captures/` に記録する。**実機が動く**。1°・1mm で約10分
+
+このフォルダで Claude Code を開くと、`.mcp.json` からサーバーが読み込まれる（最初に一度、使ってよいかを聞かれる）。ポートは `LPX_PORT`（既定は COM9）。
+
+コマンドラインから直接：
+```bat
+py -3.12 tools\picza_sensei.py status --port COM9
+py -3.12 tools\picza_sensei.py scan --port COM9 --height 632 --pitch 5 5
+```
+（コマンドラインでは高さとピッチを機械の単位で渡す：高さ 0.2mm、角度 0.2°、高さピッチ 0.2mm）
 ## 0. 準備
 
 ```bat
