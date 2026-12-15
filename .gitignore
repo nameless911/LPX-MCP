@@ -1,0 +1,5 @@
+# Roland DG のソフト（Dr.PICZA3 のコピー、元の DLL と修正版）はリポジトリに入れない
+backup/
+drpicza/
+__pycache__/
+*.pyc

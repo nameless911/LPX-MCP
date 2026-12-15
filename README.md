@@ -1,0 +1,109 @@
+# LPX-MCP
+
+PICZA LPX-250 と Dr.PICZA3 のシリアル通信を記録・解析して、最終的に MCP サーバーから LPX-250 を動かすための作業フォルダ。
+
+- 確認済み：Dr.PICZA3 の「環境設定」→ 通信ポートは **COM9**
+- 有力（LPXDrv.dll に埋め込まれた機種定義 `Name=NX-01` より）：**ComBaudRate=115200**、PacketSize=128、回転 1800 分割（0.2°）と平面の2モード、高さ方向 2032 @127dpi = 406.4mm（LPX-250 の仕様と一致）
+- LPXDrv.dll の逆アセンブルで判明した、Dr.PICZA3 側のポート設定（静的解析のみ、実機では未確認）
+  - **ふだんは 9600 bps / 8bit / パリティなし / ストップビット1**。スキャンのデータ転送中だけ `PC0,128,115200;` を送ってから 115200 に上げ、終わったら `PC0,50,9600;` で 9600 に戻す（詳しくは docs/protocol_notes.md）
+  - フロー制御：**RTS/CTS と DTR/DSR の両方でハードウェアハンドシェイク**（fOutxCtsFlow・fOutxDsrFlow・RTS_CONTROL_HANDSHAKE・DTR_CONTROL_HANDSHAKE）、XON/XOFF なし
+  - 入出力のバッファは 0x4000 / 0x1000、オーバーラップI/O。開いた後に EscapeCommFunction(SETDTR)、閉じるときに CLRDTR
+  - 根拠：SetCommState の呼び出し元（0x10018cb0）と、通信オブジェクトのコンストラクタにある既定値（0x100181e8）。機種定義から変えられるのは ComBaudRate だけで、それ以外は既定値のまま
+  - DSR も見ているので、ケーブルで DTR/DSR（DB9 なら 4/6）が未接続でも送信が止まる
+- プロトコルの下調べ：docs/protocol_notes.md（ASCII で `;` 終端のコマンドと、ESC＋1文字の制御。実機では未確認）
+- serial_bridge.py は、PC→実機の流れに `PC…;` が出てきたら、それを COM9 へ送り終えてから COM9 側のボーレートを切り替える（ログには `baud` 行が残る）。切り替えを止めるには `--no-follow-baud`、待ち時間は `--switch-delay`（既定 0.01 秒）。偽のポートでは確認したが、実機ではまだ確認していない
+
+```
+LPX-MCP/
+  README.md
+  requirements.txt
+  tools/
+    lpxlog.py         ログ形式（JSON Lines）の共通処理
+    serial_bridge.py  Dr.PICZA3 と実機の間に入って中継しつつ全部記録する
+    log_view.py       ログのタイムライン表示・統計・2本の差分
+    replay.py         ログ中の PC→実機 メッセージを確認しながら実機へ送り直す
+  captures/           キャプチャの保存先
+```
+
+## 0. 準備
+
+```bat
+cd %USERPROFILE%\LPX-MCP
+py -3.12 -m pip install -r requirements.txt
+```
+
+### com0com（仮想シリアルペア）
+
+Dr.PICZA3 と実機の間に割り込むための仮想 COM ペアを作る。インストーラは自分で入手すること（x64 版は署名済みの 2.2.2.0 を使う。署名なし版は Windows 10/11 で弾かれる）。
+
+インストール後、com0com のフォルダで管理者権限のコマンドプロンプトを開いて実行する：
+
+```bat
+setupc install PortName=COM20 PortName=COM21
+```
+
+- COM20：Dr.PICZA3 につなぐ側
+- COM21：serial_bridge.py が開く側
+
+**この PC での実際（2026-12-15）**：署名済みの 3.0.0.0 を入れた。インストーラーが **COM10 ⇔ COM11**（CNCA1/CNCB1）の組を作っていたので、名前は変えずにこれを使う。COM10 が Dr.PICZA3 側、COM11 が中継側。データも DTR→DSR/CTS/DCD も、つながっていることを確認済み。以下の COM20/COM21 は COM10/COM11 に読み替える。
+
+## 1. 先に通信条件を確定させる
+
+**ボーレートなどを間違えたまま中継すると、実機にゴミが届いてエラー停止（オレンジ点滅）する。** 当てずっぽうで試すのはやめて、先に次のどちらかで確定させる。
+
+1. ロジアナで直結の TX/RX を取る（Dr.PICZA3 → COM9 のまま、普通に接続操作だけする）。ビット幅からボーレート、パリティ、ストップビットが決まる。RTS/CTS と DTR/DSR も一緒に取っておくと、フロー制御の有無もわかる。
+2. マニュアルや本体の DIP スイッチ・設定表に書いてある条件を確認する。
+
+## 2. キャプチャ
+
+1. Dr.PICZA3 の「ファイル → 環境設定 → 通信ポート」を **COM20** に変える
+2. 中継を起動する（条件は手順1で確定させた値に置き換える）
+   ```bat
+   py -3.12 tools\serial_bridge.py --host COM21 --device COM9 --baud 9600 --parity N --stopbits 1 --label connect
+   ```
+3. Dr.PICZA3 で操作する。中継のウィンドウに文字を打って Enter を押すと、ログにマーカーが入る（例：`SCAN押した`）
+4. Ctrl+C で止めると `captures\<日時>_<label>.jsonl` に保存される
+5. 終わったら Dr.PICZA3 の通信ポートを COM9 に戻す
+
+### 取る順番（1操作につき1ファイル）
+
+| label | 操作 |
+|---|---|
+| `connect` | Dr.PICZA3 の起動から実機を認識するまで |
+| `settings_a` / `settings_b` | スキャン設定を開いて閉じる。ピッチなどを1項目だけ変えて2回取る |
+| `scan_small` | 小さい範囲・粗いピッチでスキャンして完了まで |
+| `scan_abort` | スキャンを開始して、途中で止める |
+| `table` | 回転テーブルだけを動かす操作があれば、それだけ |
+| `scan_plane` / `scan_cylinder` | 平らな板と円柱をスキャンする（形がわかっているもので点群との対応を取る） |
+
+1つのファイルに1つの操作だけが入るように取ると、差分で意味が割れやすい。
+
+## 3. 解析
+
+```bat
+py -3.12 tools\log_view.py captures\XXXX_connect.jsonl
+py -3.12 tools\log_view.py captures\XXXX_connect.jsonl --hex
+py -3.12 tools\log_view.py captures\XXXX_scan_small.jsonl --summary
+py -3.12 tools\log_view.py --diff captures\XXXX_settings_a.jsonl captures\XXXX_settings_b.jsonl
+```
+
+- `->` は PC→実機、`<-` は実機→PC
+- `--summary` の printable の割合で、ASCII のコマンドなのかバイナリなのかの当たりがつく
+- 同じ向きで `--gap` 秒（デフォルト 0.02）以内に続いたチャンクは、1つのメッセージにまとめて表示する
+
+## 4. 再現テスト
+
+```bat
+py -3.12 tools\replay.py captures\XXXX_connect.jsonl --list
+py -3.12 tools\replay.py captures\XXXX_connect.jsonl --port COM9 --rtscts --dsrdtr --only 0 1
+```
+
+- デフォルトでは1通ずつ内容を表示して y/n を聞いてくる。`--yes` は中身がわかってから使う
+- 最初は `connect` の先頭など、動きが出ないものから試す。スキャン開始系は最後にする
+- 実機が返したものは `captures\*_replay.jsonl` に残る
+- 実機がオレンジ点滅で止まったら、その場で中断してリセットしてから再開する
+
+## メモ
+
+- やることは TODO.md にまとめてある（RTS/CTS 未接続ケーブル問題、リセット線の引き出しなど）
+- serial_bridge.py の信号線の中継は、com0com のデフォルト結線（RTS→CTS、DTR→DSR/DCD）を前提にしている。結線を変えた場合は `mirror_lines()` を直すこと
