@@ -23,3 +23,7 @@
 - [ ] README の表にある順番でキャプチャを取る
 - [ ] ASCII かバイナリかを判定して、コマンドの一覧を作る
 - [ ] MCP サーバー **picza-sensei**（PICZA先生）にまとめる。Dr.PICZA3 も DLL も使わず、Python から直接コマンドを送る（接続 → PC で 115200 → AC/IW2/PT/SD → BS → ESC G を繰り返す → PC で 9600 に戻す）
+
+- [x] PICZA先生（tools/picza_sensei.py）で Dr.PICZA3 なしの回転スキャンに成功（2026-12-15）。1回目との半径の差は中央値 0.025mm
+- [ ] picza_sensei：最後のパケットのあと、32; になるまで待ってから 9600 に戻す修正を実機で確かめる
+- [ ] picza_sensei を MCP サーバーの道具（status / scan）で包む

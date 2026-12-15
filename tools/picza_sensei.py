@@ -171,8 +171,9 @@ def rotary_scan(lpx: LPX, height: int, pitch_a: int, pitch_z: int,
                 el = time.time() - t0
                 progress(f"packet {i + 1}/{n_packets}  {el:.0f}s  "
                          f"(~{el / (i + 1) * (n_packets - i - 1):.0f}s left)")
-        # wait for the scanner to finish (status 1 = busy)
-        for _ in range(100):
+        # wait for the scanner to finish (status 1 = busy, 32 = finished).
+        # It can stay busy for well over 20 s after the last packet.
+        for _ in range(600):
             st = lpx.status()
             if st != 1:
                 break
