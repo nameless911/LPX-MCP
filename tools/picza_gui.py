@@ -76,6 +76,7 @@ class Main(QMainWindow):
         super().__init__()
         self.app, self.st = app, app.seiton_settings
         self.busy = False
+        self.scanning = False                  # 中止 only means something while the scanner runs
         self.stop_flag = threading.Event()
         self.bridge = Bridge()
         self.bridge.message.connect(self.log)
@@ -500,7 +501,7 @@ class Main(QMainWindow):
                                       progress=lambda s, n=o.name: self.bridge.message.emit(f"{n}：{s}"))
                 out[i] = (o.changed(mesh=m), rep)
             return {"kind": "mesh", "out": out, "solid": solid}
-        self._run(work)
+        self._run(work, doing="ポリゴンメッシュを作っています…")
 
     def delete_mesh(self):
         tg = self._targets("mesh")
@@ -697,8 +698,8 @@ class Main(QMainWindow):
             return
         h, pa, pz = self.dialog.settings_units()
         can_scan = not busy and 1800 % pa == 0
-        self.dialog.set_busy(busy, can_scan)
-        self.acts["中止"].setEnabled(busy)
+        self.dialog.set_busy(busy and self.scanning, can_scan)
+        self.acts["中止"].setEnabled(busy and self.scanning)
         self.acts["状態を確認"].setEnabled(not busy)
         self.b_scan.setEnabled(not busy)
 
@@ -709,8 +710,11 @@ class Main(QMainWindow):
     def open_dialog(self):
         self.dialog.show(); self.dialog.raise_(); self.dialog.activateWindow()
 
-    def _run(self, work):
+    def _run(self, work, scanning=False, doing=""):
+        self.scanning = scanning
         self.set_busy(True)
+        if doing:
+            self.lbl_now.setText(doing)
 
         def target():
             try:
@@ -781,7 +785,7 @@ class Main(QMainWindow):
             return {"kind": "scan", "ply": out, "pts": pts, "rings": len(rings), "stamp": stamp,
                     "cond": f"回転スキャン：高さ 0〜{h * 0.2:.1f} mm、角度 {pa * 0.2:g}°・高さ {pz * 0.2:g} mm ごと",
                     "stopped": self.stop_flag.is_set(), "log": cap}
-        self._run(work)
+        self._run(work, scanning=True, doing="スキャン中…")
 
     def do_stop(self):
         if self.busy:
@@ -794,6 +798,8 @@ class Main(QMainWindow):
 
     def on_finished(self, r):
         self.set_busy(False)
+        self.scanning = False
+        self.lbl_now.setText("")
         if isinstance(r, Exception):
             self.log(f"うまくいきませんでした：{r}")
             self.statusBar().showMessage(f"うまくいきませんでした：{r}", 15000)

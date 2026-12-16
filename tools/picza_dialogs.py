@@ -90,6 +90,8 @@ def extra_css(c):
     QToolBar QToolButton[iconbtn="true"]:pressed {{ background:#bfbab0; }}
     QPushButton#scanbtn, QPushButton#scanbtn:hover, QPushButton#scanbtn:disabled {{ background:transparent; border:none; padding:0; }}
     QPushButton#scanbtn:pressed {{ padding:2px 0 0 2px; }}
+    QCheckBox::indicator {{ width:14px; height:14px; border:1px solid {c['line']}; border-radius:2px; background:{c['menu']}; }}
+    QCheckBox::indicator:checked {{ background:{c['acc']}; border-color:{c['acc']}; image:none; }}
     QToolBar {{ background:{c['bar']}; border:none; border-bottom:1px solid {c['line']}; spacing:4px; padding:3px 6px; }}
     QToolBar::separator {{ background:{c['line']}; width:1px; margin:3px 6px; }}
     QFrame#haze {{ background:rgba(128,128,128,0.10); border:none; border-radius:6px; }}
