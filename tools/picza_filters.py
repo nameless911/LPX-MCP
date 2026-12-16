@@ -25,6 +25,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from scipy.ndimage import gaussian_filter, median_filter
+from scipy.signal import savgol_filter
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from picza_sensei import write_ply  # noqa: E402
@@ -203,12 +204,100 @@ def roughness(cloud: Cloud, mask: np.ndarray | None = None) -> float:
 
 
 # ---------------------------------------------------------------- filters
-def f_remove_spikes(c: Cloud, m, threshold_mm: float = 0.5, size_mm: float = 1.0):
+def spike_deviation(c: Cloud, size_mm: float = 1.0) -> np.ndarray:
+    """How sharp each point is: |radius - median of its size_mm neighbourhood| (mm)."""
     kz, ka = _cells(c, size_mm)
     med = _nan_median(c.G, _odd(max(3, kz)), _odd(max(3, ka)))
-    bad = m & (np.abs(c.G - med) > threshold_mm)
+    return np.abs(c.G - med)
+
+
+def _in_span(dev, threshold_mm, max_mm):
+    with np.errstate(invalid="ignore"):
+        sel = dev > threshold_mm
+        if max_mm is not None:
+            sel &= dev <= max_mm
+    return sel
+
+
+def f_remove_spikes(c: Cloud, m, threshold_mm: float = 0.5, size_mm: float = 1.0,
+                    max_mm: float | None = None):
+    bad = m & _in_span(spike_deviation(c, size_mm), threshold_mm, max_mm)
     G = c.G.copy(); G[bad] = np.nan
     return G
+
+
+def incidence(c: Cloud, normal_mm: float = 1.0) -> np.ndarray:
+    """Signed horizontal angle (deg) between the laser ray and the surface normal.
+
+    The laser points at the table axis, so a ray meets the surface at angle
+    atan(dr/dtheta / r): 0 when the surface faces the sensor squarely, positive
+    when the surface turns one way. The surface is median-filtered and smoothed
+    over normal_mm first, or the scanner noise would swamp the derivative.
+    """
+    kz, ka = _cells(c, normal_mm)
+    M = _nan_median(c.G, _odd(kz), _odd(ka))
+    S, _ = _nan_gauss(M, *_cells(c, normal_mm * 1.5))
+    dth = np.radians(c.step)
+    drdth = (np.roll(S, -1, 1) - np.roll(S, 1, 1)) / (2 * dth)
+    return np.degrees(np.arctan2(drdth, S))
+
+
+def _ring_reference(c: Cloud, size_mm: float) -> np.ndarray:
+    """Expected radius along each ring that follows curves: a median (to ignore
+    spikes and streaks) then a quadratic Savitzky-Golay fit over size_mm.
+    A plain median sits inside a curved surface and flags good points there."""
+    _, ka = _cells(c, size_mm / 2)
+    med = _nan_median(c.G, 1, _odd(ka))
+    _, kw = _cells(c, size_mm)
+    w = _odd(max(5, kw))
+    pad = w // 2 + 1
+    A = np.concatenate([med[:, -pad:], med, med[:, :pad]], 1)
+    return savgol_filter(A, w, 2, axis=1)[:, pad:-pad]
+
+
+def specular_deviation(c: Cloud, band_min_deg: float = 0.0, band_max_deg: float = 10.0,
+                       size_mm: float = 4.0, normal_mm: float = 3.0) -> np.ndarray:
+    """|radius - curve-following reference| (mm) where the surface faces the
+    mirror angle (band_min_deg..band_max_deg); NaN elsewhere."""
+    s = incidence(c, normal_mm)
+    dev = np.abs(c.G - _ring_reference(c, size_mm))
+    dev[~((s >= band_min_deg) & (s <= band_max_deg))] = np.nan
+    return dev
+
+
+def f_remove_specular(c: Cloud, m, band_min_deg: float = 0.0, band_max_deg: float = 10.0,
+                      threshold_mm: float = 0.3, size_mm: float = 4.0, normal_mm: float = 3.0,
+                      max_mm: float | None = None):
+    """Drop points that sit where a glossy surface mirrors the laser into the camera.
+
+    On the LPX-250 (charger test, 2026-12-16) the spikes on glossy faces come only
+    when the face turns +2..+6 deg from the laser: the face then bisects laser
+    and camera. Inside that band a point is dropped if it is more than
+    threshold_mm off the median of a window size_mm wide along the ring (wide,
+    because a mirror streak runs the full height and is several columns wide);
+    outside the band nothing is touched.
+
+    Measured on the charger faces (z 3-24 mm, 2026-12-16), face std / good points lost:
+      raw 0.232 / -;  remove_spikes 0.3: 0.154 / 51;  remove_specular: 0.167 / 111;
+      remove_specular then remove_spikes 0.5: 0.141 / 183.
+    So on flat faces it is not better than remove_spikes at the same threshold:
+    good points there are rarely 0.3 mm off anyway. The band only helps where
+    the surface has real fine detail that remove_spikes would cut. Normals come
+    from the surface itself, so a wide mirror streak can still shift the band.
+    """
+    dev = specular_deviation(c, band_min_deg, band_max_deg, size_mm, normal_mm)
+    bad = m & _in_span(dev, threshold_mm, max_mm)
+    G = c.G.copy(); G[bad] = np.nan
+    return G
+
+
+# filter name -> (deviation function, the params it takes) for showing the distribution
+DEVIATION = {
+    "remove_spikes": (lambda c, size_mm=1.0, **_: spike_deviation(c, size_mm), ("size_mm",)),
+    "remove_specular": (lambda c, band_min_deg=0.0, band_max_deg=10.0, size_mm=4.0, normal_mm=3.0, **_:
+                        specular_deviation(c, band_min_deg, band_max_deg, size_mm, normal_mm),
+                        ("band_min_deg", "band_max_deg", "size_mm", "normal_mm")),
+}
 
 
 def f_median(c: Cloud, m, size_mm: float = 0.6):
@@ -269,7 +358,8 @@ def f_delete(c: Cloud, m):
 
 
 FILTERS = {
-    "remove_spikes": (f_remove_spikes, "Drop points farther than threshold_mm from the median of their size_mm neighbourhood (spikes, grazing-angle streaks). Params: threshold_mm=0.5, size_mm=1.0"),
+    "remove_spikes": (f_remove_spikes, "Drop points farther than threshold_mm from the median of their size_mm neighbourhood (spikes, grazing-angle streaks). A point is dropped only up to max_mm if given (keep huge outliers, or pick a band of sharpness). Params: threshold_mm=0.5, size_mm=1.0, max_mm=none"),
+    "remove_specular": (f_remove_specular, "Drop mirror-reflection spikes on glossy surfaces: only where the surface turns band_min_deg..band_max_deg from the laser (the LPX-250 shows them at +2..+6 deg), a point more than threshold_mm off the median along the ring is dropped. Only acts inside that band, so real detail elsewhere is left alone; on flat faces it is not better than remove_spikes (charger test 2026-12-16). Params: band_min_deg=0, band_max_deg=10, threshold_mm=0.3, size_mm=4.0, normal_mm=3.0, max_mm=none"),
     "median": (f_median, "Replace each point by the median of a size_mm square around it (at least 3 x 3 cells). Params: size_mm=0.6"),
     "gaussian": (f_gaussian, "Gaussian smoothing over the surface (NaN-aware). Rounds edges too. Params: sigma_mm=0.5"),
     "bilateral": (f_bilateral, "Edge-preserving smoothing: like gaussian, but neighbours whose radius differs by much more than range_mm barely count, so steps and engraved lines survive. Params: sigma_mm=0.6, range_mm=auto (2.5 x the roughness in the region)"),
