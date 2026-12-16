@@ -45,6 +45,16 @@ SEC_PER_TURN = 4.05          # one table turn, whatever the angle pitch (measure
 MAX_HEIGHT_MM = 406.4
 DEG_PER_PX = 0.4             # mouse rotation speed of the 3D view
 
+# (name, shortcut, elevation, azimuth): pyqtgraph puts the camera at azimuth 0 on +X, -90 on -Y
+VIEWS = [
+    ("正面", "Ctrl+1", 0, -90),
+    ("背面", "Ctrl+2", 0, 90),
+    ("左", "Ctrl+3", 0, 180),
+    ("右", "Ctrl+4", 0, 0),
+    ("天面", "Ctrl+5", 90, -90),
+    ("底面", "Ctrl+6", -90, -90),
+]
+
 # よくあるパターン（名詞）：角度ピッチ deg、高さピッチ mm
 PRESETS = [
     ("下見（2°・2mm）", 2.0, 2.0),
@@ -199,7 +209,33 @@ class View3D(gl.GLViewWidget):
         self.mesh = None
         self.center = QVector3D(0, 0, 0)
         self.extent = 100.0
+        self.ortho = False
         self.reset_view()
+
+    def set_ortho(self, on):
+        self.ortho = on
+        self.update()
+
+    def projectionMatrix(self, region, viewport):
+        """Perspective as pyqtgraph draws it, or a parallel projection of the same size at the centre."""
+        if not self.ortho:
+            return super().projectionMatrix(region, viewport)
+        x0, y0, w, h = viewport
+        dist = self.opts["distance"]
+        r = dist * np.tan(0.5 * np.radians(self.opts["fov"]))   # half-width seen at the centre
+        t = r * h / w
+        left = r * ((region[0] - x0) * (2.0 / w) - 1)
+        right = r * ((region[0] + region[2] - x0) * (2.0 / w) - 1)
+        bottom = t * ((region[1] - y0) * (2.0 / h) - 1)
+        top = t * ((region[1] + region[3] - y0) * (2.0 / h) - 1)
+        from PySide6.QtGui import QMatrix4x4
+        tr = QMatrix4x4()
+        tr.ortho(left, right, bottom, top, dist * 0.001 - dist * 10, dist * 10)
+        return tr
+
+    def look_from(self, elev, azim):
+        """Turn to a view along an axis, keeping the distance (zoom)."""
+        self.setCameraPosition(elevation=elev, azimuth=azim)
 
     def show_grid(self, G, dz, step):
         if self.mesh is not None:
@@ -458,8 +494,9 @@ class Main(QMainWindow):
             ]),
             ("表示", [
                 ("視点を戻す", "斜め上から見る、はじめの視点に戻す"),
-                ("正面から", "真横から見る"),
-                ("上から", "真上から見下ろす"),
+                ("視点", [(f"{n}から", f"{n}から見る") for n, *_ in VIEWS]),
+                None,
+                ("平行投影", "平行投影と遠近（パース）を切り替える。平行投影では、奥の物も同じ大きさに見える"),
             ]),
             ("スキャナー", [
                 ("スキャンの設定…", "範囲とピッチを決めてスキャンする窓を開く"),
@@ -468,12 +505,13 @@ class Main(QMainWindow):
             ]),
             ("ヘルプ", [("使い方", "画面の読み方を下に出す")]),
         ], shortcuts={"スキャンの設定…": "F5", "状態を確認": "F6", "中止": "Esc",
-                      "視点を戻す": "Home"}, handlers={
+                      "視点を戻す": "Home", "平行投影": "T",
+                      **{f"{n}から": k for n, k, *_ in VIEWS}}, handlers={
             "開く…": self.open_ply,
             "スキャンのフォルダを開く": lambda: os.startfile(ROOT / "scans"),
             "視点を戻す": lambda: self.view3d.reset_view(),
-            "正面から": lambda: self.view3d.reset_view(elev=0, azim=-90),
-            "上から": lambda: self.view3d.reset_view(elev=90, azim=-90),
+            **{f"{n}から": (lambda *_, e=e, a=a: self.view3d.look_from(e, a)) for n, _, e, a in VIEWS},
+            "平行投影": lambda *_: self.toggle_ortho(),
             "スキャンの設定…": self.open_dialog,
             "状態を確認": self.do_status,
             "中止": self.do_stop,
@@ -493,8 +531,11 @@ class Main(QMainWindow):
         self.b_status = self.tool(tb, "状態", "LPX-250 を探して 9600 bps の待機に戻し、状態を見る（F6）", self.do_status)
         tb.addSeparator()
         self.tool(tb, "視点を戻す", "斜め上から見る、はじめの視点に戻す（Home）", lambda: self.view3d.reset_view())
-        self.tool(tb, "正面", "真横から見る", lambda: self.view3d.reset_view(elev=0, azim=-90))
-        self.tool(tb, "上", "真上から見下ろす", lambda: self.view3d.reset_view(elev=90, azim=-90))
+        for n, k, e, a in VIEWS:
+            self.tool(tb, n, f"{n}から見る（{k}）", lambda _=False, e=e, a=a: self.view3d.look_from(e, a))
+        tb.addSeparator()
+        self.b_ortho = self.tool(tb, "平行投影", "平行投影と遠近（パース）を切り替える（T）", self.toggle_ortho)
+        self.b_ortho.setCheckable(True)
 
         # ---- the view ----
         self.view3d = View3D()
@@ -508,6 +549,12 @@ class Main(QMainWindow):
 
         self.dialog = ScanDialog(self)
         self.set_busy(False)
+
+    def toggle_ortho(self, *_):
+        on = not self.view3d.ortho
+        self.view3d.set_ortho(on)
+        self.b_ortho.setChecked(on)
+        self.statusBar().showMessage("平行投影にしました" if on else "遠近（パース）にしました", 3000)
 
     def tool(self, tb, text, tip, fn):
         b = QToolButton()
