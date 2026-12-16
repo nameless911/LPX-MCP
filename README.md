@@ -32,6 +32,11 @@ Dr.PICZA3 も DLL も使わずに、LPX-250 と直接話す MCP サーバー。�
 道具：
 - `status(port)`：9600 / 115200 のどちらにいても見つけて 9600 に戻し、機種と状態を返す（0 = 待機、1 = 動作中、32 = 通信エラーのビット。違う速さのバイトが届くと立つ）
 - `scan(height_mm, angle_pitch_deg, z_pitch_mm, port)`：回転スキャン。点群を `scans/` に PLY で保存し、やりとりを `captures/` に記録する。**実機が動く**。1°・1mm で約10分
+- `cloud_info(path)`：点群（.ply か Dr.PICZA3 の .pij）の点の数、高さと半径の範囲、格子の大きさ、ざらつき（mm）を返す
+- `list_filters()`：使えるフィルターと、領域の指定のしかた
+- `filter_cloud(path, steps, output_name)`：フィルターを順番にかけて、新しい PLY を `scans/` に保存する（元のファイルは残す）。各段に領域（`z_min`・`z_max`・`angle_from`・`angle_to`・`r_min`・`r_max`）を付けられる。フィルターは `remove_spikes`・`median`・`gaussian`・`bilateral`（段差や筋を残す）・`fill_holes`・`delete`。ならす前に `remove_spikes` をかける（ならすフィルターはトゲを段差とみなして残すため）。中身は `tools/picza_filters.py`
+
+GUI は `py -3.12 tools\picza_gui.py`（Dr.PICZA3 風の画面。.ply と .pij を開ける。Ctrl+1〜6 で6方向の視点、T で平行投影）。
 
 このフォルダで Claude Code を開くと、`.mcp.json` からサーバーが読み込まれる（最初に一度、使ってよいかを聞かれる）。ポートは `LPX_PORT`（既定は COM9）。
 

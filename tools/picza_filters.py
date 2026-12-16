@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Point-cloud filters for rotary scans, applied to a chosen region.
+
+A rotary scan is a grid: one row per height step, one column per angle step,
+each cell a radius (NaN where the laser got no return). Filters work on that
+grid, so "neighbours" are the cells around a point on the surface.
+
+  cloud = load("scans/x.ply")                      # or a Dr.PICZA3 .pij
+  cloud, report = apply(cloud, [
+      {"filter": "remove_spikes", "threshold_mm": 0.5},
+      {"filter": "bilateral", "sigma_mm": 0.6, "range_mm": 0.15,
+       "region": {"z_min": 0, "z_max": 20}},
+  ])
+  save(cloud, "scans/x_filtered.ply")
+
+Region keys (all optional, mm and degrees): z_min, z_max, angle_from,
+angle_to (may wrap past 360), r_min, r_max. A filter changes only cells inside
+its region; it may read the cells around them.
+"""
+from __future__ import annotations
+
+import pathlib
+import sys
+from dataclasses import dataclass
+
+import numpy as np
+from scipy.ndimage import gaussian_filter, median_filter
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from picza_sensei import write_ply  # noqa: E402
+
+
+@dataclass
+class Cloud:
+    G: np.ndarray        # radius in mm, rows = height, columns = angle; NaN = no point
+    dz: float            # mm between rows
+    step: float          # degrees between columns
+    name: str = ""
+
+    @property
+    def points(self) -> int:
+        return int(np.sum(~np.isnan(self.G)))
+
+    def xyz(self) -> np.ndarray:
+        nz, na = self.G.shape
+        th = np.radians(np.arange(na) * self.step)
+        z = np.repeat((np.arange(nz) * self.dz)[:, None], na, 1)
+        ok = ~np.isnan(self.G)
+        r = self.G[ok]
+        return np.c_[r * np.cos(th[None, :].repeat(nz, 0)[ok]), r * np.sin(th[None, :].repeat(nz, 0)[ok]), z[ok]]
+
+    def cell_mm(self) -> tuple[float, float]:
+        """Size of a cell on the surface: (height, along the circumference) in mm."""
+        r = float(np.nanmedian(self.G)) if self.points else 1.0
+        return self.dz, r * np.radians(self.step)
+
+
+# ---------------------------------------------------------------- reading / writing
+def read_ply(path) -> np.ndarray:
+    with open(path) as f:
+        n = 0
+        for line in f:
+            if line.startswith("element vertex"):
+                n = int(line.split()[2])
+            if line.strip() == "end_header":
+                break
+        return np.loadtxt(f, max_rows=n).reshape(-1, 3)
+
+
+def read_pij(path) -> np.ndarray:
+    """Scan data from a Dr.PICZA3 project (.pij), as points in mm.
+
+    After the "TRV8" tag the data is a run of little-endian int32 tokens:
+    'S' (0x53) starts a ring, 'V' (0x56) angle z r is a point, 'I' (0x49)
+    angle z -32768 a point without a return. Angle in 0.2 deg, z in 0.2 mm,
+    r in 1/1016 in, the same units as the scanner sends (2026-12-15).
+    """
+    b = pathlib.Path(path).read_bytes()
+    st = b.index(b"TRV8") + 4
+    for off in range(8):
+        w = np.frombuffer(b[st + off:st + off + 4 * ((len(b) - st - off) // 4)], dtype="<i4")
+        if len(w) > 1 and w[0] == 0x53 and w[1] in (0x56, 0x49):
+            break
+    else:
+        raise ValueError("no rotary scan data in this .pij")
+    pts, i = [], 0
+    while i < len(w):
+        if w[i] == 0x53:
+            i += 1
+        elif w[i] in (0x56, 0x49) and i + 3 < len(w):
+            a, z, r = w[i + 1:i + 4]
+            if w[i] == 0x56 and 0 < r < 32768:
+                th = np.radians(a * 0.2)
+                rm = r * 25.4 / 1016
+                pts.append((rm * np.cos(th), rm * np.sin(th), z * 0.2))
+            i += 4
+        else:
+            break
+    return np.array(pts, float)
+
+
+def read_points(path) -> np.ndarray:
+    return read_pij(path) if str(path).lower().endswith(".pij") else read_ply(path)
+
+
+def to_grid(P, name: str = "") -> Cloud:
+    """Points of a rotary scan -> radius grid (height step x angle step, NaN = no return)."""
+    P = np.asarray(P, float).reshape(-1, 3)
+    zs = np.unique(np.round(P[:, 2], 3))
+    dz = float(np.median(np.diff(zs))) if len(zs) > 1 else 1.0
+    zi = np.round(P[:, 2] / dz).astype(int)
+    ang = np.degrees(np.arctan2(P[:, 1], P[:, 0])) % 360
+    # angle step: the finest spacing inside the fullest ring, snapped to 0.2 deg
+    ring = ang[zi == np.bincount(zi).argmax()]
+    d = np.diff(np.sort(ring))
+    step = max(0.2, round(float(np.median(d[d > 1e-3])) / 0.2) * 0.2) if len(d) else 1.0
+    nb = int(round(360 / step))
+    ai = np.round(ang / step).astype(int) % nb
+    G = np.full((zi.max() + 1, nb), np.nan)
+    G[zi, ai] = np.hypot(P[:, 0], P[:, 1])
+    return Cloud(G, dz, step, name)
+
+
+def load(path) -> Cloud:
+    return to_grid(read_points(path), pathlib.Path(path).stem)
+
+
+def save(cloud: Cloud, path) -> pathlib.Path:
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_ply(path, cloud.xyz().tolist())
+    return path
+
+
+# ---------------------------------------------------------------- regions
+def region_mask(cloud: Cloud, region: dict | None) -> np.ndarray:
+    nz, na = cloud.G.shape
+    z = np.arange(nz)[:, None] * cloud.dz
+    a = np.arange(na)[None, :] * cloud.step
+    m = np.ones((nz, na), bool)
+    region = region or {}
+    unknown = set(region) - {"z_min", "z_max", "angle_from", "angle_to", "r_min", "r_max"}
+    if unknown:
+        raise ValueError(f"unknown region keys: {sorted(unknown)}")
+    if "z_min" in region:
+        m &= z >= region["z_min"] - 1e-6
+    if "z_max" in region:
+        m &= z <= region["z_max"] + 1e-6
+    if "angle_from" in region or "angle_to" in region:
+        a0 = region.get("angle_from", 0.0) % 360
+        a1 = region.get("angle_to", 360.0) % 360 or 360.0
+        m &= ((a >= a0) & (a <= a1)) if a0 <= a1 else ((a >= a0) | (a <= a1))
+    if "r_min" in region:
+        m &= ~(cloud.G < region["r_min"])
+    if "r_max" in region:
+        m &= ~(cloud.G > region["r_max"])
+    return m
+
+
+# ---------------------------------------------------------------- helpers
+def _cells(cloud: Cloud, mm: float) -> tuple[float, float]:
+    cz, ca = cloud.cell_mm()
+    return mm / cz, mm / ca
+
+
+def _nan_gauss(G, sz, sa):
+    """Gaussian smoothing that ignores NaN cells (wraps around the angle)."""
+    ok = ~np.isnan(G)
+    num = gaussian_filter(np.where(ok, G, 0.0), (sz, sa), mode=("nearest", "wrap"))
+    den = gaussian_filter(ok.astype(float), (sz, sa), mode=("nearest", "wrap"))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return num / den, den
+
+
+def _nan_median(G, kz, ka):
+    """Median of the neighbourhood, NaN cells filled from the row median first."""
+    fill = np.where(np.isnan(G), np.nanmedian(G), G)
+    pad = ka // 2 + 1
+    A = np.concatenate([fill[:, -pad:], fill, fill[:, :pad]], 1)   # wrap the angle by hand
+    return median_filter(A, size=(kz, ka), mode="nearest")[:, pad:-pad]
+
+
+def _odd(n: float) -> int:
+    n = max(3, int(round(n)))          # at least 3 cells, or a median is a no-op
+    return n if n % 2 else n + 1
+
+
+def roughness(cloud: Cloud, mask: np.ndarray | None = None) -> float:
+    """Std of the radius about a 9-cell running mean along each ring (mm): a noise gauge."""
+    G = cloud.G
+    k = 4
+    P = np.concatenate([G[:, -k:], G, G[:, :k]], 1)
+    from numpy.lib.stride_tricks import sliding_window_view as sw
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        mean = np.nanmean(sw(P, 2 * k + 1, axis=1), axis=2)
+        res = G - mean
+        if mask is not None:
+            res = np.where(mask, res, np.nan)
+        v = float(np.nanstd(res))
+    return v if np.isfinite(v) else None
+
+
+# ---------------------------------------------------------------- filters
+def f_remove_spikes(c: Cloud, m, threshold_mm: float = 0.5, size_mm: float = 1.0):
+    kz, ka = _cells(c, size_mm)
+    med = _nan_median(c.G, _odd(max(3, kz)), _odd(max(3, ka)))
+    bad = m & (np.abs(c.G - med) > threshold_mm)
+    G = c.G.copy(); G[bad] = np.nan
+    return G
+
+
+def f_median(c: Cloud, m, size_mm: float = 0.6):
+    kz, ka = _cells(c, size_mm)
+    med = _nan_median(c.G, _odd(kz), _odd(ka))
+    return np.where(m & ~np.isnan(c.G), med, c.G)
+
+
+def f_gaussian(c: Cloud, m, sigma_mm: float = 0.5):
+    sz, sa = _cells(c, sigma_mm)
+    sm, _ = _nan_gauss(c.G, sz, sa)
+    return np.where(m & ~np.isnan(c.G), sm, c.G)
+
+
+def f_bilateral(c: Cloud, m, sigma_mm: float = 0.6, range_mm: float | None = None):
+    """Edge-preserving: neighbours count less the more their radius differs.
+
+    range_mm defaults to 2.5 x the roughness in the region, so the scanner's
+    own noise is smoothed but steps well above it are kept.
+    """
+    if range_mm is None:
+        range_mm = 2.5 * (roughness(c, m) or 0.1)
+    sz, sa = _cells(c, sigma_mm)
+    rz, ra = int(np.ceil(2 * sz)), int(np.ceil(2 * sa))
+    G = c.G
+    ok = ~np.isnan(G)
+    num = np.zeros_like(G); den = np.zeros_like(G)
+    Gp = np.pad(np.where(ok, G, 0.0), ((rz, rz), (0, 0)), mode="edge")
+    okp = np.pad(ok, ((rz, rz), (0, 0)), mode="edge")
+    nz = G.shape[0]
+    for dzc in range(-rz, rz + 1):
+        rows = Gp[rz + dzc:rz + dzc + nz]
+        okr = okp[rz + dzc:rz + dzc + nz]
+        for dac in range(-ra, ra + 1):
+            ws = np.exp(-0.5 * ((dzc / sz) ** 2 + (dac / sa) ** 2))
+            nb = np.roll(rows, -dac, 1)
+            okn = np.roll(okr, -dac, 1)
+            with np.errstate(invalid="ignore"):
+                wr = np.exp(-0.5 * ((nb - G) / range_mm) ** 2)
+            w = np.where(okn & ok, ws * wr, 0.0)
+            num += w * nb; den += w
+    with np.errstate(invalid="ignore", divide="ignore"):
+        out = num / den
+    return np.where(m & ok, out, G)
+
+
+def f_fill_holes(c: Cloud, m, max_gap_mm: float = 1.0):
+    sz, sa = _cells(c, max_gap_mm / 2)
+    sm, den = _nan_gauss(c.G, max(sz, 0.5), max(sa, 0.5))
+    # fill only cells that have real points nearby (den well above zero)
+    fill = m & np.isnan(c.G) & (den > 0.2)
+    return np.where(fill, sm, c.G)
+
+
+def f_delete(c: Cloud, m):
+    G = c.G.copy(); G[m] = np.nan
+    return G
+
+
+FILTERS = {
+    "remove_spikes": (f_remove_spikes, "Drop points farther than threshold_mm from the median of their size_mm neighbourhood (spikes, grazing-angle streaks). Params: threshold_mm=0.5, size_mm=1.0"),
+    "median": (f_median, "Replace each point by the median of a size_mm square around it (at least 3 x 3 cells). Params: size_mm=0.6"),
+    "gaussian": (f_gaussian, "Gaussian smoothing over the surface (NaN-aware). Rounds edges too. Params: sigma_mm=0.5"),
+    "bilateral": (f_bilateral, "Edge-preserving smoothing: like gaussian, but neighbours whose radius differs by much more than range_mm barely count, so steps and engraved lines survive. Params: sigma_mm=0.6, range_mm=auto (2.5 x the roughness in the region)"),
+    "fill_holes": (f_fill_holes, "Fill missing points whose gap is up to about max_gap_mm, from the points around them. Params: max_gap_mm=1.0"),
+    "delete": (f_delete, "Delete every point in the region (e.g. the table, a stand, plug blades). No params."),
+}
+
+
+def apply(cloud: Cloud, steps: list[dict]) -> tuple[Cloud, list[dict]]:
+    """Run filters in order. Each step: {"filter": name, "region": {...}, **params}."""
+    report = []
+    G = cloud.G.copy()
+    for i, st in enumerate(steps):
+        st = dict(st)
+        name = st.pop("filter", None)
+        region = st.pop("region", None)
+        if name not in FILTERS:
+            raise ValueError(f"step {i + 1}: unknown filter {name!r}; known: {', '.join(FILTERS)}")
+        cur = Cloud(G, cloud.dz, cloud.step, cloud.name)
+        m = region_mask(cur, region)
+        before_pts, before_rough = cur.points, roughness(cur, m)
+        new = FILTERS[name][0](cur, m, **st)
+        moved = np.abs(np.nan_to_num(new) - np.nan_to_num(G))
+        after = Cloud(new, cloud.dz, cloud.step, cloud.name)
+        report.append({
+            "step": i + 1, "filter": name, "params": st, "region": region or "all",
+            "cells_in_region": int(m.sum()),
+            "points_before": before_pts, "points_after": after.points,
+            "changed_points": int(np.sum((moved > 1e-9) & ~np.isnan(new) & ~np.isnan(G))),
+            "max_change_mm": round(float(np.max(np.where(~np.isnan(new) & ~np.isnan(G), moved, 0))), 4),
+            "roughness_mm_before": None if before_rough is None else round(before_rough, 4),
+            "roughness_mm_after": None if (ra := roughness(after, m)) is None else round(ra, 4),
+        })
+        G = new
+    return Cloud(G, cloud.dz, cloud.step, cloud.name), report
+
+
+def info(cloud: Cloud) -> dict:
+    ok = ~np.isnan(cloud.G)
+    rows = np.where(ok.any(1))[0]
+    cz, ca = cloud.cell_mm()
+    return {
+        "points": cloud.points,
+        "rows": int(cloud.G.shape[0]), "columns": int(cloud.G.shape[1]),
+        "z_step_mm": round(cloud.dz, 3), "angle_step_deg": round(cloud.step, 3),
+        "cell_mm": {"height": round(cz, 3), "circumference": round(ca, 3)},
+        "z_range_mm": [round(float(rows.min() * cloud.dz), 2), round(float(rows.max() * cloud.dz), 2)] if len(rows) else None,
+        "r_range_mm": [round(float(np.nanmin(cloud.G)), 2), round(float(np.nanmax(cloud.G)), 2)] if ok.any() else None,
+        "r_median_mm": round(float(np.nanmedian(cloud.G)), 2) if ok.any() else None,
+        "roughness_mm": None if (rg := roughness(cloud)) is None else round(rg, 4),
+    }

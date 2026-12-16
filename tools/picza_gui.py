@@ -39,6 +39,7 @@ from seiton.theme import COLORS  # noqa: E402
 
 from lpxlog import CaptureLog  # noqa: E402
 from picza_sensei import HEADER_WORDS, LPX, rings_to_points, rotary_scan, write_ply  # noqa: E402
+import picza_filters as pf  # noqa: E402
 
 PORT = "COM9"
 SEC_PER_TURN = 4.05          # one table turn, whatever the angle pitch (measured 2026-12-15)
@@ -81,67 +82,6 @@ def estimate(height, pa, pz):
 def fmt_time(sec):
     m = round(sec / 60)
     return f"約 {sec:.0f} 秒" if sec < 90 else (f"約 {m} 分" if m < 90 else f"約 {m // 60} 時間 {m % 60} 分")
-
-
-def read_pij(path):
-    """Scan data from a Dr.PICZA3 project (.pij), as points in mm.
-
-    After the "TRV8" tag the data is a run of little-endian int32 tokens:
-    'S' (0x53) starts a ring, 'V' (0x56) angle z r is a point, 'I' (0x49)
-    angle z -32768 a point without a return. Angle in 0.2 deg, z in 0.2 mm,
-    r in 1/1016 in, the same units as the scanner sends (2026-12-15).
-    """
-    b = pathlib.Path(path).read_bytes()
-    st = b.index(b"TRV8") + 4
-    for off in range(8):
-        w = np.frombuffer(b[st + off:st + off + 4 * ((len(b) - st - off) // 4)], dtype="<i4")
-        if len(w) > 1 and w[0] == 0x53 and w[1] in (0x56, 0x49):
-            break
-    else:
-        raise ValueError("回転スキャンのデータが見つかりません")
-    pts, i = [], 0
-    while i < len(w):
-        if w[i] == 0x53:
-            i += 1
-        elif w[i] in (0x56, 0x49) and i + 3 < len(w):
-            a, z, r = w[i + 1:i + 4]
-            if w[i] == 0x56 and 0 < r < 32768:
-                th = np.radians(a * 0.2)
-                rm = r * 25.4 / 1016
-                pts.append((rm * np.cos(th), rm * np.sin(th), z * 0.2))
-            i += 4
-        else:
-            break
-    return np.array(pts, float)
-
-
-def read_ply(path):
-    with open(path) as f:
-        n = 0
-        for line in f:
-            if line.startswith("element vertex"):
-                n = int(line.split()[2])
-            if line.strip() == "end_header":
-                break
-        return np.loadtxt(f, max_rows=n).reshape(-1, 3)
-
-
-def to_grid(P):
-    """Points of a rotary scan -> radius grid (height step x angle step, NaN = no return)."""
-    P = np.asarray(P, float).reshape(-1, 3)
-    zs = np.unique(np.round(P[:, 2], 3))
-    dz = float(np.median(np.diff(zs))) if len(zs) > 1 else 1.0
-    zi = np.round(P[:, 2] / dz).astype(int)
-    ang = np.degrees(np.arctan2(P[:, 1], P[:, 0])) % 360
-    # angle step: the finest spacing inside the fullest ring, snapped to 0.2 deg
-    ring = ang[zi == np.bincount(zi).argmax()]
-    d = np.diff(np.sort(ring))
-    step = max(0.2, round(float(np.median(d[d > 1e-3])) / 0.2) * 0.2) if len(d) else 1.0
-    nb = int(round(360 / step))
-    ai = np.round(ang / step).astype(int) % nb
-    G = np.full((zi.max() + 1, nb), np.nan)
-    G[zi, ai] = np.hypot(P[:, 0], P[:, 1])
-    return G, dz, step
 
 
 def grid_mesh(G, dz, step):
@@ -695,7 +635,8 @@ class Main(QMainWindow):
     def show_points(self, pts, name):
         if not len(pts):
             return
-        G, dz, step = to_grid(pts)
+        c = pf.to_grid(pts)
+        G, dz, step = c.G, c.dz, c.step
         self.view3d.show_grid(G, dz, step)
         self.setWindowTitle(f"{name} — PICZA先生")
 
@@ -706,7 +647,7 @@ class Main(QMainWindow):
 
     def load(self, path):
         try:
-            pts = read_pij(path) if str(path).lower().endswith(".pij") else read_ply(path)
+            pts = pf.read_points(path)
             self.show_points(pts, pathlib.Path(path).stem)
             self.statusBar().showMessage(f"開きました：{pathlib.Path(path).name}", 6000)
         except Exception as e:  # noqa: BLE001

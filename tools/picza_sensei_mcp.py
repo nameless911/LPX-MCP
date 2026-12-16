@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """picza-sensei (PICZA先生): MCP server for the Roland LPX-250 3D laser scanner.
 
-Wraps tools/picza_sensei.py. Tools:
-  status   - find the scanner, bring it back to 9600 if needed, report its state
-  scan     - rotary scan; writes a PLY point cloud and a capture log
+Wraps tools/picza_sensei.py and tools/picza_filters.py. Tools:
+  status        - find the scanner, bring it back to 9600 if needed, report its state
+  scan          - rotary scan; writes a PLY point cloud and a capture log
+  cloud_info    - size, ranges and roughness of a point cloud (.ply or Dr.PICZA3 .pij)
+  list_filters  - the filters and the region keys filter_cloud understands
+  filter_cloud  - run filters, each on a chosen region, and save a new PLY
 
 Run (stdio):  py -3.12 tools/picza_sensei_mcp.py
 Env: LPX_PORT (default COM9)
@@ -24,6 +27,7 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 from lpxlog import CaptureLog  # noqa: E402
 from picza_sensei import LPX, LPXError, rings_to_points, rotary_scan, write_ply  # noqa: E402
+import picza_filters as pf  # noqa: E402
 
 DEFAULT_PORT = os.environ.get("LPX_PORT", "COM9")
 HEIGHT_MAX_MM = 406.4
@@ -37,7 +41,10 @@ server = MCPServer(
         "scan moves real hardware (the table turns, the sensor moves) and takes "
         "about 10 minutes at 1 deg / 1 mm pitch, much longer at finer pitch: "
         "confirm with the user that an object is on the table before calling it. "
-        "Only one call talks to the scanner at a time."
+        "Only one call talks to the scanner at a time. "
+        "cloud_info, list_filters and filter_cloud only read and write point-cloud "
+        "files (never the scanner) and never overwrite their input. For noisy scans, "
+        "run remove_spikes before any smoothing: smoothing filters keep spikes."
     ),
 )
 
@@ -127,6 +134,73 @@ async def scan(height_mm: float = 126.4, angle_pitch_deg: float = 1.0,
         return {"error": str(e), "messages": lines[-5:]}
     finally:
         _busy.release()
+
+
+def _cloud_path(path: str) -> pathlib.Path:
+    p = pathlib.Path(path)
+    for cand in (p, ROOT / p, ROOT / "scans" / p):
+        if cand.is_file():
+            return cand.resolve()
+    raise FileNotFoundError(f"no such point cloud: {path}")
+
+
+@server.tool()
+def cloud_info(path: str) -> dict:
+    """Describe a point cloud: points, grid size, z and radius ranges (mm), cell size, roughness.
+
+    path: a .ply or Dr.PICZA3 .pij file, absolute, relative to the project, or a
+    name inside scans/. Roughness is the std of the radius about a 9-cell running
+    mean along each ring, a gauge of the scanner noise.
+    """
+    try:
+        p = _cloud_path(path)
+        return {"path": str(p), **pf.info(pf.load(p))}
+    except (OSError, ValueError) as e:
+        return {"error": str(e)}
+
+
+@server.tool()
+def list_filters() -> dict:
+    """The filters filter_cloud can run, their parameters, and the region keys."""
+    return {
+        "filters": {name: doc for name, (_, doc) in pf.FILTERS.items()},
+        "region": ("optional per step: z_min, z_max (mm above the table), angle_from, "
+                   "angle_to (degrees, may wrap past 360), r_min, r_max (mm from the axis). "
+                   "Only cells inside the region change; cells around them may be read."),
+        "tips": ["run remove_spikes first: bilateral and median keep spikes as 'edges'",
+                 "gaussian lowers roughness most but rounds edges and engraved lines; "
+                 "bilateral keeps them",
+                 "use delete with a region to cut away the table, a stand or plug blades"],
+    }
+
+
+@server.tool()
+def filter_cloud(path: str, steps: list[dict], output_name: str | None = None) -> dict:
+    """Run filters in order and save the result as a new PLY in scans/ (the input is kept).
+
+    steps: e.g. [{"filter": "remove_spikes", "threshold_mm": 0.5},
+                 {"filter": "bilateral", "sigma_mm": 0.6, "region": {"z_min": 3, "z_max": 24}}]
+    Each step reports points before/after, how many points moved and by how much,
+    and the roughness (mm) inside its region before and after.
+    output_name: file name for the result (default: <input>_<filters>.ply).
+    """
+    try:
+        p = _cloud_path(path)
+        cloud = pf.load(p)
+        out, report = pf.apply(cloud, steps)
+        if output_name:
+            name = pathlib.Path(output_name).with_suffix(".ply").name
+        else:
+            name = f"{p.stem}_" + "+".join(s.get("filter", "?") for s in steps) + ".ply"
+        dest = ROOT / "scans" / name
+        k = 2
+        while dest.exists():
+            dest = ROOT / "scans" / f"{pathlib.Path(name).stem}-{k}.ply"
+            k += 1
+        pf.save(out, dest)
+        return {"input": str(p), "output": str(dest), "steps": report, "result": pf.info(out)}
+    except (OSError, ValueError, TypeError) as e:
+        return {"error": str(e)}
 
 
 if __name__ == "__main__":
