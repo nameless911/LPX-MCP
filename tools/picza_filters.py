@@ -68,36 +68,49 @@ def read_ply(path) -> np.ndarray:
         return np.loadtxt(f, max_rows=n).reshape(-1, 3)
 
 
-def read_pij(path) -> np.ndarray:
-    """Scan data from a Dr.PICZA3 project (.pij), as points in mm.
+def read_pij_scans(path) -> list[np.ndarray]:
+    """Every scan in a Dr.PICZA3 project (.pij), each as points in mm.
 
-    After the "TRV8" tag the data is a run of little-endian int32 tokens:
-    'S' (0x53) starts a ring, 'V' (0x56) angle z r is a point, 'I' (0x49)
-    angle z -32768 a point without a return. Angle in 0.2 deg, z in 0.2 mm,
-    r in 1/1016 in, the same units as the scanner sends (2026-12-15).
+    A scan's data follows a "{TRV" tag and a uint32 count. It is a run of
+    little-endian int32 tokens: 'S' (0x53) starts a ring, 'V' (0x56) angle z r
+    is a point, 'I' (0x49) angle z -32768 a point without a return. Angle in
+    0.2 deg, z in 0.2 mm, r in 1/1016 in, the scanner's own units. A project
+    can hold several scans (Dr.PICZA3's scan list), each with its own
+    "{CSRS" header and "{TRV" block (2026-12-17).
     """
     b = pathlib.Path(path).read_bytes()
-    st = b.index(b"TRV8") + 4
-    for off in range(8):
-        w = np.frombuffer(b[st + off:st + off + 4 * ((len(b) - st - off) // 4)], dtype="<i4")
-        if len(w) > 1 and w[0] == 0x53 and w[1] in (0x56, 0x49):
+    scans = []
+    pos = 0
+    while True:
+        k = b.find(b"{TRV", pos)
+        if k < 0:
             break
-    else:
+        st = k + 8                                       # tag + uint32 count
+        w = np.frombuffer(b[st:st + 4 * ((len(b) - st) // 4)], dtype="<i4")
+        pts, i = [], 0
+        while i < len(w):
+            if w[i] == 0x53:
+                i += 1
+            elif w[i] in (0x56, 0x49) and i + 3 < len(w):
+                a, z, r = w[i + 1:i + 4]
+                if w[i] == 0x56 and 0 < r < 32768:
+                    th = np.radians(a * 0.2)
+                    rm = r * 25.4 / 1016
+                    pts.append((rm * np.cos(th), rm * np.sin(th), z * 0.2))
+                i += 4
+            else:
+                break
+        if pts:
+            scans.append(np.array(pts, float))
+        pos = st + 4 * i
+    if not scans:
         raise ValueError("no rotary scan data in this .pij")
-    pts, i = [], 0
-    while i < len(w):
-        if w[i] == 0x53:
-            i += 1
-        elif w[i] in (0x56, 0x49) and i + 3 < len(w):
-            a, z, r = w[i + 1:i + 4]
-            if w[i] == 0x56 and 0 < r < 32768:
-                th = np.radians(a * 0.2)
-                rm = r * 25.4 / 1016
-                pts.append((rm * np.cos(th), rm * np.sin(th), z * 0.2))
-            i += 4
-        else:
-            break
-    return np.array(pts, float)
+    return scans
+
+
+def read_pij(path) -> np.ndarray:
+    """The first scan of a .pij (see read_pij_scans for all of them)."""
+    return read_pij_scans(path)[0]
 
 
 def read_points(path) -> np.ndarray:

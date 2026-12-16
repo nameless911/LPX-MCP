@@ -7,6 +7,7 @@ Wraps tools/picza_sensei.py and tools/picza_filters.py. Tools:
   cloud_info    - size, ranges and roughness of a point cloud (.ply or Dr.PICZA3 .pij)
   list_filters  - the filters and the region keys filter_cloud understands
   filter_cloud  - run filters, each on a chosen region, and save a new PLY
+  make_mesh     - polygon mesh from a scan (Dr.PICZA3's ポリゴンメッシュを生成), saved as STL
 
 Run (stdio):  py -3.12 tools/picza_sensei_mcp.py
 Env: LPX_PORT (default COM9)
@@ -28,6 +29,7 @@ sys.path.insert(0, str(HERE))
 from lpxlog import CaptureLog  # noqa: E402
 from picza_sensei import LPX, LPXError, rings_to_points, rotary_scan, write_ply  # noqa: E402
 import picza_filters as pf  # noqa: E402
+import picza_mesh as pm  # noqa: E402
 
 DEFAULT_PORT = os.environ.get("LPX_PORT", "COM9")
 HEIGHT_MAX_MM = 406.4
@@ -200,6 +202,32 @@ def filter_cloud(path: str, steps: list[dict], output_name: str | None = None) -
         pf.save(out, dest)
         return {"input": str(p), "output": str(dest), "steps": report, "result": pf.info(out)}
     except (OSError, ValueError, TypeError) as e:
+        return {"error": str(e)}
+
+
+@server.tool()
+def make_mesh(path: str, gap: float = 0.5, detail: float = 0.7, solid: bool = False,
+              binary: bool = True, output_name: str | None = None) -> dict:
+    """Polygon mesh from a scan (.ply or Dr.PICZA3 .pij), saved as STL in scans/.
+
+    Screened Poisson reconstruction with normals pointing away from the turntable
+    axis. gap 0 (leave sparse parts open) .. 1 (close holes along the shape);
+    detail 0 (light, fewer faces) .. 1 (keeps fine relief); solid closes the
+    mesh top and bottom (watertight, with its volume reported).
+    """
+    try:
+        p = _cloud_path(path)
+        m, rep = pm.make_mesh(pf.load(p), gap, detail, solid)
+        name = pathlib.Path(output_name).with_suffix(".stl").name if output_name else \
+            f"{p.stem}_mesh{'_solid' if solid else ''}.stl"
+        dest = ROOT / "scans" / name
+        k = 2
+        while dest.exists():
+            dest = ROOT / "scans" / f"{pathlib.Path(name).stem}-{k}.stl"
+            k += 1
+        pm.export_stl(m, dest, binary=binary)
+        return {"input": str(p), "output": str(dest), **rep}
+    except (OSError, ValueError) as e:
         return {"error": str(e)}
 
 

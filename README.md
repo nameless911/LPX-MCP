@@ -34,9 +34,28 @@ Dr.PICZA3 も DLL も使わずに、LPX-250 と直接話す MCP サーバー。�
 - `scan(height_mm, angle_pitch_deg, z_pitch_mm, port)`：回転スキャン。点群を `scans/` に PLY で保存し、やりとりを `captures/` に記録する。**実機が動く**。1°・1mm で約10分
 - `cloud_info(path)`：点群（.ply か Dr.PICZA3 の .pij）の点の数、高さと半径の範囲、格子の大きさ、ざらつき（mm）を返す
 - `list_filters()`：使えるフィルターと、領域の指定のしかた
-- `filter_cloud(path, steps, output_name)`：フィルターを順番にかけて、新しい PLY を `scans/` に保存する（元のファイルは残す）。各段に領域（`z_min`・`z_max`・`angle_from`・`angle_to`・`r_min`・`r_max`）を付けられる。フィルターは `remove_spikes`・`median`・`gaussian`・`bilateral`（段差や筋を残す）・`fill_holes`・`delete`。ならす前に `remove_spikes` をかける（ならすフィルターはトゲを段差とみなして残すため）。中身は `tools/picza_filters.py`
+- `filter_cloud(path, steps, output_name)`：フィルターを順番にかけて、新しい PLY を `scans/` に保存する（元のファイルは残す）。各段に領域（`z_min`・`z_max`・`angle_from`・`angle_to`・`r_min`・`r_max`）を付けられる。フィルターは `remove_spikes`・`median`・`gaussian`・`bilateral`（段差や筋を残す）・`fill_holes`・`delete`・`remove_specular`（ツヤ面の鏡面反射のトゲだけ）。`remove_spikes` と `remove_specular` には上限 `max_mm` も付けられる。ならす前に `remove_spikes` をかける（ならすフィルターはトゲを段差とみなして残すため）。中身は `tools/picza_filters.py`
 
-GUI は `py -3.12 tools\picza_gui.py`（Dr.PICZA3 風の画面。.ply と .pij を開ける。Ctrl+1〜6 で6方向の視点、T で平行投影）。
+- `make_mesh(path, gap, detail, solid, binary, output_name)`：スキャンからポリゴンメッシュを作って STL で保存する（Dr.PICZA3 の「ポリゴンメッシュを生成」を作り直したもの。下を参照）
+
+### GUI（PICZA先生の画面）
+
+`py -3.12 tools\picza_gui.py [開くファイル …]`。必要なもの：`py -3.12 -m pip install pyside6 pyqtgraph PyOpenGL numpy scipy matplotlib open3d trimesh ezdxf pyserial` と Seiton UI（`~/seiton-ui`）。Dr.PICZA3 と同じ並び（メニュー：ファイル・編集・表示・選択、ツールバー：標準・編集／選択・表示）に、視点とスキャナーのツールバーを足したもの。Dr.PICZA3 のヘルプ（DrPICZA.chm）に書かれた働きを、今の手法で作り直している。
+
+| Dr.PICZA3 の機能 | PICZA先生でのやり方 |
+|---|---|
+| ポリゴンメッシュを生成（隙間・細部の再現力・ソリッド化） | 回転スキャンなので点の外向きがわかる。それを使ったポアソン再構成（Open3D）。隙間＝スキャン点からどこまで面を残すか、細部＝再構成の細かさと形を保った面の削減。ソリッド化＝上下にふたの点を足して閉じた立体にする（体積も出る） |
+| 不正面を除去（スキャン方向と面の角度・稜線の長さ） | 同じ考え方。スライダーを動かすと、消える所を「ここやで」でその場に示す |
+| ノイズ除去 | トゲを外してから、段差を残してならす（選んだ範囲があればその部分だけ） |
+| 凹凸反転・ミラー | 高さ（Z）・左右（X）の反転 |
+| 選択（矩形・楕円・多角形） | 同じ。Shift で追加、右クリックで解除。選んだ点は Del で消せ、エクスポートも選んだ範囲だけになる |
+| 表示（点群・ワイヤーフレーム・隠線消去・レンダリング、エッジ、座標値と距離、スキャンリスト、オプション） | 同じ。加えて 6 方向の視点（Ctrl+1〜6）、平行投影（T） |
+| エクスポート（STL・DXF・点群） | STL（バイナリ／テキスト）・DXF（3D 面）・点群テキスト（カンマ／スペース／タブ）・PLY |
+| 開く（.pij） | 1 つの .pij に入った複数のスキャンを、スキャンリストに 1 つずつ並べる |
+
+ほかに「フィルター」（F7）：とんがり具合の分布を見て消す範囲を選び、トゲの固まりごとに消す／残すを決められる。アイコンは Dr.PICZA3 の絵柄を SVG で描き直したもので、ダーク／ライトに合わせて色が変わる。
+
+コードの分け方：`picza_gui.py`（画面）、`picza_view.py`（立体表示と選択）、`picza_dialogs.py`（窓）、`picza_doc.py`（スキャンリストと元に戻す）、`picza_mesh.py`（ポリゴン化・不正面・書き出し）、`picza_filters.py`（フィルター）、`picza_icons.py`（アイコン）。Dr.PICZA3 にあって、まだないもの：再スキャン（範囲指定の命令 IW2 の読み解きが要る）、平面スキャン、PIX 形式、.pij への保存、印刷。
 
 このフォルダで Claude Code を開くと、`.mcp.json` からサーバーが読み込まれる（最初に一度、使ってよいかを聞かれる）。ポートは `LPX_PORT`（既定は COM9）。
 

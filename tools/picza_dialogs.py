@@ -1,0 +1,980 @@
+#!/usr/bin/env python3
+"""The windows of PICZA先生 (Dr.PICZA3's dialogs, plus the filter window).
+
+  ScanDialog       スキャン設定 (range, pitch, estimate, progress)
+  FilterDialog     フィルター with the "ここやで" preview, the sharpness histogram
+                   and per-patch keep / remove
+  MeshDialog       ポリゴン化オプション (隙間, 細部の再現力, ソリッド化)
+  AbnormalDialog   不正面を除去 (angle to the scan direction, edge length)
+  OptionsDialog    オプション (colours, back faces)
+  CoordWindow      座標値と距離
+  ScanListDock     スキャンリスト
+  ask_format       ファイル形式 (binary / text) and the point separator
+"""
+from __future__ import annotations
+
+import inspect
+import pathlib
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+
+import numpy as np  # noqa: E402
+import pyqtgraph as pg  # noqa: E402
+from PySide6.QtCore import QSettings, Qt, QTimer, Signal  # noqa: E402
+from PySide6.QtGui import QColor  # noqa: E402
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog,  # noqa: E402
+                               QDialogButtonBox, QDockWidget, QDoubleSpinBox, QFormLayout, QFrame,
+                               QGridLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
+                               QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QSlider,
+                               QVBoxLayout, QWidget)
+
+from seiton.theme import COLORS  # noqa: E402
+
+import picza_filters as pf  # noqa: E402
+import picza_mesh as pm  # noqa: E402
+from picza_sensei import HEADER_WORDS  # noqa: E402
+from picza_view import DEFAULT_COLORS  # noqa: E402
+
+SEC_PER_TURN = 4.05          # one table turn, whatever the angle pitch (measured 2026-12-15)
+MAX_HEIGHT_MM = 406.4
+
+# よくあるパターン（名詞）：角度ピッチ deg、高さピッチ mm
+PRESETS = [
+    ("下見（2°・2mm）", 2.0, 2.0),
+    ("ふつう（1°・1mm）", 1.0, 1.0),
+    ("細かく（0.4°・0.4mm）", 0.4, 0.4),
+    ("最高（0.2°・0.2mm）", 0.2, 0.2),
+]
+
+
+def units(height_mm, ang_deg, z_mm):
+    """mm / deg -> the scanner's 0.2 mm / 0.2 deg units."""
+    return round(height_mm * 5), max(1, round(ang_deg * 5)), max(1, round(z_mm * 5))
+
+
+def estimate(height, pa, pz):
+    n_rings = -(-height // pz) + 1
+    n_packets = -(-(HEADER_WORDS + n_rings * (1800 // pa + 1)) // 63)
+    return n_rings, n_packets, n_rings * SEC_PER_TURN + 10
+
+
+def fmt_time(sec):
+    m = round(sec / 60)
+    return f"約 {sec:.0f} 秒" if sec < 90 else (f"約 {m} 分" if m < 90 else f"約 {m // 60} 時間 {m % 60} 分")
+
+
+def heading(text):
+    lab = QLabel(text); lab.setObjectName("head")
+    return lab
+
+
+def haze(w):
+    f = QFrame(); f.setObjectName("haze")
+    lay = QHBoxLayout(f); lay.setContentsMargins(10, 6, 10, 6); lay.addWidget(w)
+    return f
+
+
+def extra_css(c):
+    return f"""
+    QPushButton, QToolBar QToolButton {{ background:{c['menu']}; color:{c['fg']}; border:1px solid {c['line']}; border-radius:2px; padding:3px 10px; }}
+    QPushButton:hover, QToolBar QToolButton:hover {{ background:{c['bar']}; }}
+    QToolBar QToolButton:checked {{ background:{c['acc']}; color:#ffffff; border-color:{c['acc']}; }}
+    QPushButton[primary="true"], QToolBar QToolButton[primary="true"] {{ background:{c['acc']}; color:#ffffff; border-color:{c['acc']}; font-weight:600; }}
+    QPushButton[primary="true"]:hover, QToolBar QToolButton[primary="true"]:hover {{ background:{c['acchover']}; }}
+    QPushButton:disabled, QPushButton[primary="true"]:disabled,
+    QToolBar QToolButton:disabled, QToolBar QToolButton[primary="true"]:disabled {{ background:{c['bar']}; color:#888888; border-color:{c['line']}; }}
+    QToolBar QToolButton[iconbtn="true"] {{ background:#d4d0c8; border:1px solid #9a9a9a; padding:3px 6px; }}
+    QToolBar QToolButton[iconbtn="true"]:hover {{ background:#e6e3dc; }}
+    QToolBar QToolButton[iconbtn="true"]:pressed {{ background:#bfbab0; }}
+    QPushButton#scanbtn, QPushButton#scanbtn:hover, QPushButton#scanbtn:disabled {{ background:transparent; border:none; padding:0; }}
+    QPushButton#scanbtn:pressed {{ padding:2px 0 0 2px; }}
+    QToolBar {{ background:{c['bar']}; border:none; border-bottom:1px solid {c['line']}; spacing:4px; padding:3px 6px; }}
+    QToolBar::separator {{ background:{c['line']}; width:1px; margin:3px 6px; }}
+    QFrame#haze {{ background:rgba(128,128,128,0.10); border:none; border-radius:6px; }}
+    QLabel#head {{ font-weight:600; }}
+    QPlainTextEdit {{ background:{c['menu']}; color:{c['fg']}; border:1px solid {c['line']}; border-radius:2px; }}
+    QProgressBar {{ border:1px solid {c['line']}; border-radius:2px; background:{c['menu']}; text-align:center; color:{c['fg']}; }}
+    QProgressBar::chunk {{ background:{c['acc']}; }}
+    """
+
+
+
+class ScanDialog(QDialog):
+    """スキャンの設定（別ウィンドウ）：方式・ピッチ・範囲・見積もり・進み具合。"""
+
+    def __init__(self, main):
+        super().__init__(main)
+        self.main, self.st = main, main.st
+        self.setWindowTitle("スキャンの設定")
+        self.setModal(False)
+        self.resize(340, 560)
+        lay = QVBoxLayout(self)
+
+        lay.addWidget(self.heading("方式"))
+        mode = QLabel("回転スキャン（台を回し、センサーが上へ進む）")
+        mode.setWordWrap(True)
+        lay.addWidget(self.haze(mode))
+
+        lay.addWidget(self.heading("ピッチ"))
+        self.preset = QComboBox()
+        for name, *_ in PRESETS:
+            self.preset.addItem(name)
+        self.preset.addItem("自分で決めたもの")
+        self.ang = self.spin(0.2, 18.0, 0.2, " °")
+        self.zp = self.spin(0.2, 20.0, 0.2, " mm")
+        form = QFormLayout()
+        form.addRow("組み合わせ", self.preset)
+        form.addRow("角度", self.ang)
+        form.addRow("高さ", self.zp)
+        lay.addLayout(form)
+
+        lay.addWidget(self.heading("範囲"))
+        self.height_mm = self.spin(1.0, MAX_HEIGHT_MM, 0.2, " mm")
+        form2 = QFormLayout()
+        form2.addRow("台から", self.height_mm)
+        lay.addLayout(form2)
+        note = QLabel("台の上（0 mm）から、この高さまで測ります。")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+
+        lay.addWidget(self.heading("見積もり"))
+        self.lbl_est = QLabel("")
+        lay.addWidget(self.haze(self.lbl_est))
+
+        lay.addWidget(self.heading("進み具合"))
+        self.bar = QProgressBar()
+        lay.addWidget(self.bar)
+        self.logbox = QPlainTextEdit()
+        self.logbox.setReadOnly(True)
+        self.logbox.setMinimumHeight(100)
+        lay.addWidget(self.logbox, 1)
+
+        row = QHBoxLayout()
+        self.b_start = QPushButton("スキャンを始める")
+        self.b_start.setProperty("primary", True)
+        self.b_stop = QPushButton("中止")
+        self.b_close = QPushButton("閉じる")
+        for b in (self.b_start, self.b_stop):
+            row.addWidget(b)
+        row.addStretch(1)
+        row.addWidget(self.b_close)
+        lay.addLayout(row)
+        self.hint = QLabel("")
+        self.hint.setWordWrap(True)
+        self.hint.setObjectName("head")
+        lay.addWidget(self.hint)
+
+        tips = {
+            self.preset: "よく使うピッチの組み合わせ。下の数値を変えると「自分で決めたもの」になる",
+            self.ang: "角度のピッチ：1 周を何度ごとに測るか（0.2° 単位）",
+            self.zp: "高さのピッチ：何 mm ごとに 1 周測るか（0.2 mm 単位）",
+            self.height_mm: "台の上から、どの高さまで測るか（最大 406.4 mm）",
+            self.lbl_est: "周の数・点の数・かかる時間の見込み（台が 1 周するのに約 4 秒として計算）",
+            self.bar: "受け取ったパケットの数",
+            self.logbox: "スキャナーとのやりとりの記録（全部は captures フォルダに残る）",
+            self.b_close: "この窓を閉じる（スキャン中でも、スキャンは続く）",
+        }
+        for w, t in tips.items():
+            w.setToolTip("")
+            w.installEventFilter(self)
+            w.setProperty("hint", t)
+
+        self.b_start.clicked.connect(main.do_scan)
+        self.b_stop.clicked.connect(main.do_stop)
+        self.b_close.clicked.connect(self.close)
+
+        self.ang.setValue(float(self.st.value("angle", 1.0)))
+        self.zp.setValue(float(self.st.value("zpitch", 1.0)))
+        self.height_mm.setValue(float(self.st.value("height", 126.4)))
+        self.sync_preset()
+        self.preset.currentIndexChanged.connect(self.on_preset)
+        for w in (self.ang, self.zp, self.height_mm):
+            w.valueChanged.connect(self.on_values)
+        self.on_values()
+
+    # the dialog has no status bar: show the hint of the hovered item at the bottom
+    def eventFilter(self, obj, ev):
+        if ev.type() == ev.Type.Enter and obj.property("hint"):
+            self.hint.setText(obj.property("hint"))
+        elif ev.type() == ev.Type.Leave:
+            self.hint.setText(self.idle_hint())
+        return False
+
+    def idle_hint(self):
+        return self.main.scan_hint()
+
+    def heading(self, text):
+        lab = QLabel(text); lab.setObjectName("head")
+        return lab
+
+    def haze(self, w):
+        f = QFrame(); f.setObjectName("haze")
+        lay = QHBoxLayout(f); lay.setContentsMargins(10, 6, 10, 6); lay.addWidget(w)
+        return f
+
+    def spin(self, lo, hi, step, suffix):
+        s = QDoubleSpinBox()
+        s.setRange(lo, hi); s.setSingleStep(step); s.setDecimals(1); s.setSuffix(suffix)
+        return s
+
+    def on_preset(self, i):
+        if i < len(PRESETS):
+            _, a, z = PRESETS[i]
+            for w, v in ((self.ang, a), (self.zp, z)):
+                w.blockSignals(True); w.setValue(v); w.blockSignals(False)
+            self.on_values()
+
+    def sync_preset(self):
+        a, z = self.ang.value(), self.zp.value()
+        idx = next((i for i, (_, pa, pz) in enumerate(PRESETS)
+                    if abs(pa - a) < 1e-6 and abs(pz - z) < 1e-6), len(PRESETS))
+        self.preset.blockSignals(True); self.preset.setCurrentIndex(idx); self.preset.blockSignals(False)
+
+    def settings_units(self):
+        return units(self.height_mm.value(), self.ang.value(), self.zp.value())
+
+    def on_values(self):
+        self.sync_preset()
+        h, pa, pz = self.settings_units()
+        if 1800 % pa:
+            self.lbl_est.setText(f"角度 {pa * 0.2:.1f}° では 1 周が割り切れません。\n360 を割り切れる角度にしてください。")
+        else:
+            n_rings, n_packets, sec = estimate(h, pa, pz)
+            self.lbl_est.setText(f"{n_rings} 周 × {1800 // pa} 点 = {n_rings * (1800 // pa):,} 点\n"
+                                 f"{n_packets:,} パケット、{fmt_time(sec)}")
+        self.st.setValue("angle", self.ang.value())
+        self.st.setValue("zpitch", self.zp.value())
+        self.st.setValue("height", self.height_mm.value())
+        self.main.set_busy(self.main.busy)
+
+    def set_busy(self, busy, can_scan):
+        self.b_start.setEnabled(can_scan)
+        self.b_stop.setEnabled(busy)
+        for w in (self.ang, self.zp, self.height_mm, self.preset):
+            w.setEnabled(not busy)
+        self.hint.setText(self.idle_hint())
+
+
+FILTER_NAMES = {
+    "remove_spikes": "トゲを外す",
+    "remove_specular": "鏡面反射のトゲを外す",
+    "median": "中央値でならす",
+    "gaussian": "ガウスでならす",
+    "bilateral": "段差を残してならす",
+    "fill_holes": "穴を埋める",
+    "delete": "範囲を消す",
+}
+FILTER_DOCS = {
+    "remove_spikes": "まわり（比べる幅）の中央値から、しきい値より外れた点を外します。トゲや縁のスジに。ならす前にかけます。",
+    "remove_specular": "ツヤ面が、レーザーと受光部のちょうど中間を向く角度（疑う角度の範囲）でだけ、外れた点を外します。それ以外の所の細かい形は触りません。平らな面では「トゲを外す」と大差ありません。",
+    "median": "それぞれの点を、まわりの中央値に置きかえます。",
+    "gaussian": "まわりの点と平均して、なめらかにします。いちばん静かになりますが、角や筋も丸まります。",
+    "bilateral": "平らな所だけならして、段差や意匠の筋は残します。段差とみなす差は「自動」なら、その場のざらつきの 2.5 倍です。先に「トゲを外す」をかけてください。",
+    "fill_holes": "抜けている小さな穴を、まわりの点から埋めます。",
+    "delete": "範囲の中の点をすべて消します。台、粘土、刃などを取るときに。",
+}
+PARAM_NAMES = {
+    "threshold_mm": ("しきい値", " mm"), "size_mm": ("比べる幅", " mm"), "sigma_mm": ("ならす幅", " mm"),
+    "range_mm": ("段差とみなす差", " mm"), "max_gap_mm": ("埋める穴の大きさ", " mm"),
+    "band_min_deg": ("疑う角度（から）", " °"), "band_max_deg": ("疑う角度（まで）", " °"),
+    "normal_mm": ("面の向きを見る幅", " mm"),
+    "max_mm": ("上限", " mm"),
+}
+REGION_KEYS = [("z_min", "高さ（から）", " mm"), ("z_max", "高さ（まで）", " mm"),
+               ("angle_from", "角度（から）", " °"), ("angle_to", "角度（まで）", " °"),
+               ("r_min", "半径（から）", " mm"), ("r_max", "半径（まで）", " mm")]
+MOVE_MARK_MM = 0.1          # smoothing: mark points that move at least this much
+
+
+def _clusters(mask, cloud, label, kind, top=3):
+    """Group marked cells into connected patches; balloons for the biggest few."""
+    from scipy.ndimage import label as cc_label
+    lab, n = cc_label(mask, structure=np.ones((3, 3)))
+    if not n:
+        return []
+    sizes = np.bincount(lab.ravel())[1:]
+    out = []
+    G = cloud.G
+    th = np.radians(np.arange(G.shape[1]) * cloud.step)
+    for k in np.argsort(sizes)[::-1][:top]:
+        zi, ai = np.where(lab == k + 1)
+        r = np.nanmedian(G[zi, ai])
+        t = np.arctan2(np.sin(th[ai]).mean(), np.cos(th[ai]).mean())
+        xyz = (r * np.cos(t), r * np.sin(t), zi.mean() * cloud.dz)
+        verb = {"remove": "消えるで", "move": "動くで", "add": "埋めるで"}[kind]
+        out.append((xyz, f"ここやで～　{verb}\n{label} {sizes[k]:,} 点"))
+    return out
+
+
+class FilterDialog(QDialog):
+    """フィルター（別ウィンドウ）：選んで、「ここやで」で下見して、かける。"""
+
+    def __init__(self, main):
+        super().__init__(main)
+        self.main = main
+        self.setWindowTitle("フィルター")
+        self.setModal(False)
+        self.resize(400, 900)
+        lay = QVBoxLayout(self)
+        lay.addWidget(self.heading("フィルター"))
+        self.kind = QComboBox()
+        for key, name in FILTER_NAMES.items():
+            self.kind.addItem(name, key)
+        lay.addWidget(self.kind)
+        self.doc = QLabel(""); self.doc.setWordWrap(True); self.doc.setObjectName("sub")
+        lay.addWidget(self.doc)
+        lay.addWidget(self.heading("設定"))
+        self.params_form = QFormLayout()
+        lay.addLayout(self.params_form)
+        self.params = {}
+        # ---- distribution of sharpness: drag the pink band to choose what goes
+        self.dist_box = QFrame()
+        dl = QVBoxLayout(self.dist_box); dl.setContentsMargins(0, 0, 0, 0)
+        dl.addWidget(self.heading("とんがり具合の分布（ピンクの帯で消す範囲を選ぶ）"))
+        self.plot = pg.PlotWidget(background=COLORS.get("menu", "#2b2d31"))
+        self.plot.setMinimumHeight(230)
+        self.plot.setLogMode(x=True, y=True)
+        self.plot.setMouseEnabled(x=False, y=False)
+        self.plot.hideButtons()
+        self.plot.setMenuEnabled(False)
+        self.plot.setLabel("bottom", "mm")
+        self.plot.setLabel("left", "点の数")
+        self.hist = pg.PlotDataItem(stepMode="center", fillLevel=0, brush=(110, 140, 170, 160),
+                                    pen=pg.mkPen((150, 180, 210), width=1))
+        self.plot.addItem(self.hist)
+        self.band = pg.LinearRegionItem(values=(np.log10(0.5), 0.0), brush=(255, 40, 200, 60),
+                                        pen=pg.mkPen((255, 40, 200), width=2))
+        self.band.setZValue(10)
+        self.plot.addItem(self.band)
+        dl.addWidget(self.plot)
+        self.dist_note = QLabel(""); self.dist_note.setWordWrap(True)
+        dl.addWidget(self.dist_note)
+        self.band.sigRegionChanged.connect(self.band_moved)
+        dl.addWidget(self.heading("トゲの固まり（チェック＝消す、外す＝残す。立体の上のクリックでも切り替え）"))
+        self.blobs = QListWidget()
+        self.blobs.setMinimumHeight(130)
+        self.blobs.itemChanged.connect(self.blob_checked)
+        self.blobs.currentRowChanged.connect(lambda *_: self.live_timer.start())
+        dl.addWidget(self.blobs)
+        lay.addWidget(self.dist_box)
+        self.kept = None                 # cells the person chose to keep
+        self.sel = None                  # cells inside the band
+        self.lab = None                  # connected patches of self.sel
+        self.blob_ids = []               # list row -> patch label
+        self.main.view3d.clicked.connect(self.view_clicked)
+        self.dev = None                  # cached sharpness of every point for the current settings
+        self.xmax = 1.0
+        self._syncing = False
+        self.dev_timer = QTimer(self); self.dev_timer.setSingleShot(True); self.dev_timer.setInterval(300)
+        self.dev_timer.timeout.connect(self.compute_distribution)
+        self.live_timer = QTimer(self); self.live_timer.setSingleShot(True); self.live_timer.setInterval(120)
+        self.live_timer.timeout.connect(self.live_preview)
+        lay.addWidget(self.heading("範囲（空欄＝制限なし）"))
+        rform = QFormLayout()
+        self.region = {}
+        for key, name, suffix in REGION_KEYS:
+            sp = QDoubleSpinBox()
+            sp.setRange(-1, 999); sp.setDecimals(1); sp.setSingleStep(1.0); sp.setSuffix(suffix)
+            sp.setSpecialValueText("なし"); sp.setValue(-1)
+            rform.addRow(name, sp)
+            self.region[key] = sp
+            sp.valueChanged.connect(lambda *_: self.dev_timer.start())
+        lay.addLayout(rform)
+        self.result = QLabel(""); self.result.setWordWrap(True)
+        lay.addWidget(self.haze(self.result))
+        lay.addStretch(1)
+        row = QHBoxLayout()
+        self.b_preview = QPushButton("ここやで（下見）")
+        self.b_apply = QPushButton("かける"); self.b_apply.setProperty("primary", True)
+        self.b_clear = QPushButton("下見を消す")
+        self.b_close = QPushButton("閉じる")
+        for b in (self.b_preview, self.b_apply, self.b_clear):
+            row.addWidget(b)
+        row.addStretch(1); row.addWidget(self.b_close)
+        lay.addLayout(row)
+        self.b_preview.clicked.connect(self.preview)
+        self.b_apply.clicked.connect(self.apply)
+        self.b_clear.clicked.connect(self.main.view3d.clear_preview)
+        self.b_close.clicked.connect(self.close)
+        self.kind.currentIndexChanged.connect(self.rebuild)
+        self.rebuild()
+
+    def heading(self, text):
+        lab = QLabel(text); lab.setObjectName("head")
+        return lab
+
+    def haze(self, w):
+        f = QFrame(); f.setObjectName("haze")
+        lay = QHBoxLayout(f); lay.setContentsMargins(10, 6, 10, 6); lay.addWidget(w)
+        return f
+
+    def rebuild(self):
+        while self.params_form.rowCount():
+            self.params_form.removeRow(0)
+        self.params = {}
+        key = self.kind.currentData()
+        fn, doc = pf.FILTERS[key]
+        self.doc.setText(FILTER_DOCS.get(key, ""))
+        for name, prm in inspect.signature(fn).parameters.items():
+            if name in ("c", "m"):
+                continue
+            label, suffix = PARAM_NAMES.get(name, (name, ""))
+            sp = QDoubleSpinBox()
+            sp.setRange(0, 999); sp.setDecimals(2); sp.setSingleStep(0.05); sp.setSuffix(suffix)
+            if prm.default is None:
+                sp.setSpecialValueText("なし" if name == "max_mm" else "自動"); sp.setValue(0)
+            else:
+                sp.setValue(float(prm.default))
+            self.params_form.addRow(label, sp)
+            self.params[name] = (sp, prm.default)
+            if key in pf.DEVIATION and name in pf.DEVIATION[key][1]:
+                sp.valueChanged.connect(lambda *_: self.dev_timer.start())
+            elif name in ("threshold_mm", "max_mm"):
+                sp.valueChanged.connect(self.spins_moved)
+        self.main.view3d.clear_preview()
+        self.result.setText("「ここやで（下見）」で、変わる所を画面で示します。")
+        self.dist_box.setVisible(key in pf.DEVIATION)
+        self.dev = None
+        self.kept = None
+        if key in pf.DEVIATION:
+            self.compute_distribution()
+
+    # ---- the distribution and its band
+    def compute_distribution(self):
+        key = self.kind.currentData()
+        c = self.main.cloud
+        if key not in pf.DEVIATION or c is None:
+            return
+        fn, names = pf.DEVIATION[key]
+        kw = {n: self.params[n][0].value() for n in names if n in self.params}
+        dev = fn(c, **kw)
+        reg = {k: sp.value() for k, sp in self.region.items() if sp.value() >= 0}
+        dev = np.where(pf.region_mask(c, reg), dev, np.nan)
+        self.dev = dev
+        vals = dev[~np.isnan(dev)]
+        if not len(vals):
+            self.hist.setData([0, 1], [0]); self.dist_note.setText("この範囲には点がありません。")
+            return
+        # log axis: sharpness runs from the scanner noise (~0.05 mm) to spikes of tens of mm
+        self.xmin = 0.02             # the radius comes in 0.025 mm counts: finer bins would only comb
+        self.xmax = float(max(1.0, np.max(vals)) * 1.05)
+        edges = np.logspace(np.log10(self.xmin), np.log10(self.xmax), 91)
+        counts, _ = np.histogram(np.clip(vals, self.xmin, self.xmax), bins=edges)
+        self.hist.setData(edges, counts + 1)          # +1 so empty bins sit on the log axis
+        lo, hi = np.log10(self.xmin), np.log10(self.xmax)
+        self.plot.setXRange(lo, hi, padding=0.02)
+        self.band.setBounds((lo, hi))
+        self.over = 0
+        self.spins_moved()
+
+    def span(self):
+        a, b = (10 ** v for v in self.band.getRegion())
+        return a, (None if b >= self.xmax * 0.995 else b)
+
+    def band_moved(self):
+        if self._syncing:
+            return
+        a, b = self.span()
+        self._syncing = True
+        if "threshold_mm" in self.params:
+            self.params["threshold_mm"][0].setValue(round(a, 2))
+        if "max_mm" in self.params:
+            self.params["max_mm"][0].setValue(0 if b is None else round(b, 2))
+        self._syncing = False
+        self.live_timer.start()
+
+    def spins_moved(self, *_):
+        if self._syncing or "threshold_mm" not in self.params:
+            return
+        a = self.params["threshold_mm"][0].value()
+        b = self.params["max_mm"][0].value() if "max_mm" in self.params else 0
+        self._syncing = True
+        a = min(max(a, self.xmin), self.xmax)
+        b = self.xmax if b <= 0 else min(max(b, a), self.xmax)
+        self.band.setRegion((np.log10(a), np.log10(b)))
+        self._syncing = False
+        self.live_timer.start()
+
+    def live_preview(self):
+        """Mark what the band would remove, straight from the cached sharpness;
+        patches the person chose to keep are shown green and spared."""
+        from scipy.ndimage import label as cc_label
+        c = self.main.cloud
+        if self.dev is None or c is None:
+            return
+        if self.kept is None or self.kept.shape != c.G.shape:
+            self.kept = np.zeros(c.G.shape, bool)
+        a, b = self.span()
+        sel = pf._in_span(self.dev, a, b) & ~np.isnan(c.G)
+        lab, n = cc_label(sel, structure=np.ones((3, 3)))
+        self.sel, self.lab = sel, lab
+        sizes = np.bincount(lab.ravel())[1:] if n else np.array([], int)
+        order = np.argsort(sizes)[::-1]
+        th = np.radians(np.arange(c.G.shape[1]) * c.step)
+        cur = self.blobs.currentRow()
+        focus = self.blob_ids[cur] if 0 <= cur < len(self.blob_ids) else None
+        # list (biggest first)
+        self.blobs.blockSignals(True)
+        self.blobs.clear()
+        self.blob_ids = []
+        info = {}
+        for k in order[:150]:
+            lid = int(k) + 1
+            zi, ai = np.where(lab == lid)
+            kept = self.kept[zi, ai].mean() > 0.5
+            r = np.nanmedian(c.G[zi, ai])
+            t = np.arctan2(np.sin(th[ai]).mean(), np.cos(th[ai]).mean())
+            xyz = (r * np.cos(t), r * np.sin(t), zi.mean() * c.dz)
+            info[lid] = (zi, ai, kept, xyz, int(sizes[k]))
+            it = QListWidgetItem(f"{sizes[k]:,} 点　最大 {np.nanmax(self.dev[zi, ai]):.2f} mm　"
+                                 f"高さ {zi.mean() * c.dz:.1f} mm　角度 {np.degrees(t) % 360:.0f}°")
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Unchecked if kept else Qt.Checked)
+            self.blobs.addItem(it)
+            self.blob_ids.append(lid)
+        if focus in self.blob_ids:
+            self.blobs.setCurrentRow(self.blob_ids.index(focus))
+        self.blobs.blockSignals(False)
+        remove, keep = sel & ~self.kept, sel & self.kept
+        name = FILTER_NAMES[self.kind.currentData()]
+        groups = []
+        rem_ids = [lid for lid in self.blob_ids if not info[lid][2]]
+        keep_ids = [lid for lid in self.blob_ids if info[lid][2]]
+        def balloons(ids, verb):
+            out = []
+            for lid in ids:
+                zi, ai, kept, xyz, sz = info[lid]
+                out.append((xyz, f"ここやで～　{verb}\n{name} {sz:,} 点"))
+            return out
+        show_rem = rem_ids[:3] + ([focus] if focus in rem_ids[3:] else [])
+        show_keep = keep_ids[:2] + ([focus] if focus in keep_ids[2:] else [])
+        if remove.any():
+            groups.append(("remove", pf.Cloud(np.where(remove, c.G, np.nan), c.dz, c.step).xyz(),
+                           balloons(show_rem, "消えるで")))
+        if keep.any():
+            groups.append(("keep", pf.Cloud(np.where(keep, c.G, np.nan), c.dz, c.step).xyz(),
+                           balloons(show_keep, "残すで")))
+        nr, nk = int(remove.sum()), int(keep.sum())
+        upper = "上限なし" if b is None else f"{b:.2f} mm まで"
+        notice = (f"{name}：{a:.2f} mm より外れた点（{upper}）　消える {nr:,} 点（{100 * nr / max(c.points, 1):.1f}%）"
+                  + (f"　残す {nk:,} 点" if nk else ""))
+        self.main.view3d.set_preview(groups, notice)
+        self.dist_note.setText(f"選んだ範囲：{a:.2f}〜{'最大' if b is None else f'{b:.2f}'} mm　"
+                               f"固まり {n:,} 個、消える {nr:,} 点" + (f"、残す {nk:,} 点" if nk else ""))
+        self.result.setText(notice)
+
+    def toggle_blob(self, lid, keep=None):
+        cells = self.lab == lid
+        if keep is None:
+            keep = not self.kept[cells].any()
+        self.kept[cells] = keep
+        self.live_preview()
+
+    def blob_checked(self, item):
+        row = self.blobs.row(item)
+        if 0 <= row < len(self.blob_ids):
+            self.toggle_blob(self.blob_ids[row], keep=item.checkState() != Qt.Checked)
+
+    def view_clicked(self, x, y):
+        """Click a pink (or green) patch on the model to keep it (or delete it again)."""
+        if not self.isVisible() or self.sel is None or not self.sel.any():
+            return
+        c = self.main.cloud
+        zi, ai = np.where(self.sel)
+        th = np.radians(ai * c.step)
+        r = c.G[zi, ai]
+        P = np.c_[r * np.cos(th), r * np.sin(th), zi * c.dz]
+        S = self.main.view3d.project(P)
+        d = np.hypot(S[:, 0] - x, S[:, 1] - y)
+        if np.all(np.isnan(d)):
+            return
+        k = int(np.nanargmin(d))
+        if d[k] > 14:
+            return
+        lid = int(self.lab[zi[k], ai[k]])
+        if lid in self.blob_ids:
+            self.blobs.blockSignals(True)
+            self.blobs.setCurrentRow(self.blob_ids.index(lid))
+            self.blobs.blockSignals(False)
+        self.toggle_blob(lid)
+
+    def step(self):
+        st = {"filter": self.kind.currentData()}
+        for name, (sp, default) in self.params.items():
+            if default is None and sp.value() == 0:
+                continue
+            st[name] = sp.value()
+        reg = {k: sp.value() for k, sp in self.region.items() if sp.value() >= 0}
+        if reg:
+            st["region"] = reg
+        return st
+
+    def run(self):
+        c = self.main.cloud
+        if c is None:
+            self.result.setText("先に点群を開いてください。")
+            return None
+        out, rep = pf.apply(c, [self.step()])
+        return c, out, rep[0]
+
+    def preview(self):
+        if self.kind.currentData() in pf.DEVIATION:
+            if self.dev is None:
+                self.compute_distribution()
+            self.live_preview()
+            return
+        r = self.run()
+        if not r:
+            return
+        before, after, rep = r
+        name = FILTER_NAMES[self.kind.currentData()]
+        nb, na_ = ~np.isnan(before.G), ~np.isnan(after.G)
+        removed, added = nb & ~na_, ~nb & na_
+        moved = nb & na_ & (np.abs(np.nan_to_num(after.G) - np.nan_to_num(before.G)) >= MOVE_MARK_MM)
+        groups = []
+        for kind, mask, src in (("remove", removed, before), ("move", moved, after), ("add", added, after)):
+            if mask.any():
+                keep = np.where(mask, src.G, np.nan)
+                groups.append((kind, pf.Cloud(keep, src.dz, src.step).xyz(), _clusters(mask, src, name, kind)))
+        total = before.points
+        parts = []
+        if removed.any(): parts.append(f"消える {removed.sum():,} 点（{100 * removed.sum() / total:.1f}%）")
+        if moved.any(): parts.append(f"{MOVE_MARK_MM} mm 以上動く {moved.sum():,} 点")
+        if added.any(): parts.append(f"埋まる {added.sum():,} 点")
+        notice = f"{name}：" + ("、".join(parts) if parts else "変わる点はありません")
+        self.main.view3d.set_preview(groups, notice)
+        rb, ra = rep["roughness_mm_before"], rep["roughness_mm_after"]
+        self.result.setText(notice + (f"\nざらつき {rb} → {ra} mm" if rb is not None else ""))
+
+    def apply(self):
+        if self.kind.currentData() in pf.DEVIATION and self.sel is not None and self.main.cloud is not None:
+            c = self.main.cloud
+            gone = self.sel & ~self.kept & ~np.isnan(c.G)
+            G = c.G.copy(); G[gone] = np.nan
+            kept = int((self.sel & self.kept).sum())
+            self.main.push_cloud(pf.Cloud(G, c.dz, c.step, c.name),
+                                 f"{FILTER_NAMES[self.kind.currentData()]}：{int(gone.sum()):,} 点を消しました"
+                                 + (f"（{kept:,} 点は残しました）" if kept else ""))
+            self.main.view3d.clear_preview()
+            self.dev = None; self.sel = None; self.kept = None
+            self.compute_distribution()
+            self.result.setText("かけました。「編集 → 元に戻す」（Ctrl+Z）で戻せます。")
+            return
+        r = self.run()
+        if not r:
+            return
+        before, after, rep = r
+        self.main.push_cloud(after, f"{FILTER_NAMES[self.kind.currentData()]}をかけました"
+                                    f"（{rep['points_before']:,} → {rep['points_after']:,} 点）")
+        self.main.view3d.clear_preview()
+        self.result.setText("かけました。「編集 → 元に戻す」（Ctrl+Z）で戻せます。")
+
+
+
+
+def _slider(lo_text, hi_text, value=50):
+    """A Dr.PICZA3-style slider with words at both ends (0..100)."""
+    w = QWidget()
+    lay = QHBoxLayout(w); lay.setContentsMargins(0, 0, 0, 0)
+    s = QSlider(Qt.Horizontal); s.setRange(0, 100); s.setValue(value)
+    lay.addWidget(QLabel(lo_text)); lay.addWidget(s, 1); lay.addWidget(QLabel(hi_text))
+    w.slider = s
+    return w
+
+
+class MeshDialog(QDialog):
+    """ポリゴン化オプション."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("ポリゴン化オプション")
+        st = QSettings("seiton-ui", "picza-sensei")
+        lay = QVBoxLayout(self)
+        lay.addWidget(heading("隙間"))
+        self.gap = _slider("開ける", "塞ぐ", int(st.value("mesh/gap", 50)))
+        lay.addWidget(self.gap)
+        note = QLabel("点がまばらな所に面を張るかどうか。塞ぐほど、大きな穴まで周りの形に沿って埋めます。")
+        note.setWordWrap(True); note.setObjectName("sub"); lay.addWidget(note)
+        lay.addWidget(heading("細部の再現力"))
+        self.detail = _slider("高い", "低い", 100 - int(st.value("mesh/detail", 70)))
+        lay.addWidget(self.detail)
+        note = QLabel("高いほど小さな凹凸まで残ります（面の数が増えます）。低いほど面を減らして軽くします。")
+        note.setWordWrap(True); note.setObjectName("sub"); lay.addWidget(note)
+        self.solid = QCheckBox("ソリッド化（穴を埋めて、閉じた立体にする。上と下にふたをします）")
+        self.solid.setChecked(st.value("mesh/solid", "false") == "true")
+        lay.addWidget(self.solid)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("作る"); bb.button(QDialogButtonBox.Cancel).setText("キャンセル")
+        bb.accepted.connect(self.accept); bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def values(self):
+        gap = self.gap.slider.value() / 100
+        detail = 1 - self.detail.slider.value() / 100
+        st = QSettings("seiton-ui", "picza-sensei")
+        st.setValue("mesh/gap", int(gap * 100)); st.setValue("mesh/detail", int(detail * 100))
+        st.setValue("mesh/solid", "true" if self.solid.isChecked() else "false")
+        return gap, detail, self.solid.isChecked()
+
+
+class AbnormalDialog(QDialog):
+    """不正面を除去: shows what goes ("ここやで") while the sliders move."""
+
+    def __init__(self, main):
+        super().__init__(main)
+        self.main = main
+        self.setWindowTitle("不正面を除去")
+        lay = QVBoxLayout(self)
+        self.use_angle = QCheckBox("スキャン方向と面の角度"); self.use_angle.setChecked(True)
+        lay.addWidget(self.use_angle)
+        self.angle = _slider("小さく", "大きく", 70); lay.addWidget(self.angle)
+        self.angle_lab = QLabel(""); self.angle_lab.setObjectName("sub"); lay.addWidget(self.angle_lab)
+        self.use_edge = QCheckBox("稜線の長さ"); self.use_edge.setChecked(True)
+        lay.addWidget(self.use_edge)
+        self.edge = _slider("短く", "長く", 40); lay.addWidget(self.edge)
+        self.edge_lab = QLabel(""); self.edge_lab.setObjectName("sub"); lay.addWidget(self.edge_lab)
+        note = QLabel("センサーから見て真横に近い面（壁の縁、張り出しの境目など）と、点の間を長く渡る面を取り除きます。"
+                      "残る点の位置は変わりません。")
+        note.setWordWrap(True); lay.addWidget(note)
+        self.result = QLabel(""); self.result.setWordWrap(True); lay.addWidget(haze(self.result))
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("除去する"); bb.button(QDialogButtonBox.Cancel).setText("キャンセル")
+        bb.accepted.connect(self.accept); bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.timer = QTimer(self); self.timer.setSingleShot(True); self.timer.setInterval(150)
+        self.timer.timeout.connect(self.preview)
+        for w in (self.angle.slider, self.edge.slider):
+            w.valueChanged.connect(lambda *_: self.timer.start())
+        for w in (self.use_angle, self.use_edge):
+            w.toggled.connect(lambda *_: self.timer.start())
+        self.finished.connect(lambda *_: self.main.view3d.clear_preview())
+        self.preview()
+
+    def values(self):
+        ang = 45 + 44 * self.angle.slider.value() / 100            # 45 .. 89 deg
+        edge = 0.3 * (40 ** (self.edge.slider.value() / 100))        # 0.3 .. 12 mm, log
+        self.angle_lab.setText(f"{ang:.0f}° より真横に近い面を除去")
+        self.edge_lab.setText(f"{edge:.2f} mm より長い稜線を持つ面を除去")
+        return (ang if self.use_angle.isChecked() else 90.0), (edge if self.use_edge.isChecked() else None)
+
+    def preview(self):
+        ang, edge = self.values()
+        groups, total = [], 0
+        for i, o in self.main.doc.visible():
+            if o.cloud is None:
+                continue
+            new, rep = pm.remove_abnormal_faces(o.cloud, ang, edge)
+            gone = ~np.isnan(o.cloud.G) & np.isnan(new.G)
+            total += int(gone.sum())
+            if gone.any():
+                P = pm.grid_xyz(pf.Cloud(np.where(gone, o.cloud.G, np.nan), o.cloud.dz, o.cloud.step)).reshape(-1, 3)
+                P = P[~np.isnan(P).any(1)]
+                groups.append(("remove", P, _clusters(gone, o.cloud, "不正面", "remove", top=2)))
+        self.main.view3d.set_preview(groups, f"不正面を除去：消える点 {total:,} 点")
+        self.result.setText(f"消える点 {total:,} 点（どの面にも残らない点）")
+
+
+class OptionsDialog(QDialog):
+    """オプション: colours of the view, back faces."""
+
+    NAMES = [("wire", "ワイヤフレーム・点群"), ("render", "レンダリング"), ("bg_top", "背景［上］"),
+             ("bg_bottom", "背景［下］"), ("edge", "エッジ")]
+
+    def __init__(self, view):
+        super().__init__(view.window())
+        self.view = view
+        self.setWindowTitle("オプション")
+        self.colors = dict(view.colors)
+        lay = QVBoxLayout(self)
+        grid = QGridLayout()
+        self.buttons = {}
+        for r, (key, name) in enumerate(self.NAMES):
+            grid.addWidget(QLabel(name), r, 0)
+            b = QPushButton(); b.setFixedSize(60, 24)
+            b.clicked.connect(lambda _=False, k=key: self.pick(k))
+            grid.addWidget(b, r, 1)
+            self.buttons[key] = b
+        lay.addLayout(grid)
+        self.back = QCheckBox("裏面を表示（オフにすると、穴の奥が見やすくなります）")
+        self.back.setChecked(view.backfaces)
+        lay.addWidget(self.back)
+        row = QHBoxLayout()
+        reset = QPushButton("はじめの色に戻す"); reset.clicked.connect(self.reset)
+        row.addWidget(reset); row.addStretch(1)
+        lay.addLayout(row)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Cancel).setText("キャンセル")
+        bb.accepted.connect(self.accept); bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.paint()
+
+    def paint(self):
+        for k, b in self.buttons.items():
+            b.setStyleSheet(f"background:{self.colors[k]}; border:1px solid #888; border-radius:2px;")
+
+    def pick(self, key):
+        c = QColorDialog.getColor(QColor(self.colors[key]), self, "色")
+        if c.isValid():
+            self.colors[key] = c.name()
+            self.paint()
+
+    def reset(self):
+        self.colors = dict(DEFAULT_COLORS)
+        self.paint()
+
+    def apply(self):
+        self.view.colors = dict(self.colors)
+        self.view.backfaces = self.back.isChecked()
+        st = QSettings("seiton-ui", "picza-sensei")
+        for k, v in self.colors.items():
+            st.setValue(f"view/{k}", v)
+        st.setValue("view/backfaces", "true" if self.view.backfaces else "false")
+
+
+def load_view_options(view):
+    st = QSettings("seiton-ui", "picza-sensei")
+    for k in DEFAULT_COLORS:
+        v = st.value(f"view/{k}")
+        if v:
+            view.colors[k] = v
+    view.backfaces = st.value("view/backfaces", "true") == "true"
+
+
+class CoordWindow(QDialog):
+    """座標値と距離: the point under the mouse, two picked points, their distance."""
+
+    def __init__(self, main):
+        super().__init__(main)
+        self.main = main
+        self.setWindowTitle("座標値と距離")
+        self.setModal(False)
+        g = QGridLayout(self)
+        self.cells = {}
+        for r, name in enumerate(("現在", "座標１", "座標２", "距離")):
+            g.addWidget(QLabel(name + "："), r, 0)
+            for c, ax in enumerate("XYZ"):
+                g.addWidget(QLabel(ax + "："), r, 1 + 2 * c)
+                lab = QLabel("-"); lab.setMinimumWidth(70); lab.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                g.addWidget(lab, r, 2 + 2 * c)
+                self.cells[(name, ax)] = lab
+        g.addWidget(QLabel("長さ："), 4, 0)
+        self.length = QLabel("-"); g.addWidget(self.length, 4, 1, 1, 3)
+        g.addWidget(QLabel("単位：mm"), 4, 5, 1, 2)
+        note = QLabel("立体の上をクリックして点を選びます（座標１ → 座標２ → また座標１…）。"
+                      "測るのはスキャンした点どうしの距離です。")
+        note.setWordWrap(True); note.setObjectName("sub")
+        g.addWidget(note, 5, 0, 1, 7)
+        self.points = []
+
+    def show_row(self, name, p):
+        for i, ax in enumerate("XYZ"):
+            self.cells[(name, ax)].setText("-" if p is None else f"{p[i]:.3f}")
+
+    def hover(self, p):
+        self.show_row("現在", p)
+
+    def pick(self, p):
+        if len(self.points) >= 2:
+            self.points = []
+        self.points.append(np.asarray(p, float))
+        self.show_row("座標１", self.points[0])
+        self.show_row("座標２", self.points[1] if len(self.points) > 1 else None)
+        if len(self.points) == 2:
+            d = self.points[1] - self.points[0]
+            self.show_row("距離", d)
+            self.length.setText(f"{np.linalg.norm(d):.3f}")
+        else:
+            self.show_row("距離", None); self.length.setText("-")
+        self.main.view3d.measure = list(self.points)
+        self.main.view3d.update()
+
+
+class ScanListDock(QDockWidget):
+    """スキャンリスト: show / hide, rename, conditions, delete."""
+
+    def __init__(self, main):
+        super().__init__("スキャンリスト", main)
+        self.main = main
+        self.setObjectName("scanlist")
+        w = QWidget(); lay = QVBoxLayout(w); lay.setContentsMargins(6, 6, 6, 6)
+        self.list = QListWidget()
+        self.list.itemChanged.connect(self.changed)
+        self.list.currentRowChanged.connect(self.current)
+        lay.addWidget(self.list)
+        self.info = QLabel(""); self.info.setWordWrap(True); self.info.setObjectName("sub")
+        lay.addWidget(self.info)
+        row = QHBoxLayout()
+        self.b_del = QPushButton("削除"); self.b_del.clicked.connect(self.delete)
+        row.addStretch(1); row.addWidget(self.b_del)
+        lay.addLayout(row)
+        self.setWidget(w)
+        self._sync = False
+
+    def refresh(self):
+        self._sync = True
+        self.list.clear()
+        for o in self.main.doc.objs:
+            kind = "スキャンデータ" + ("＋ポリゴンメッシュ" if o.mesh is not None else "") if o.cloud is not None else "ポリゴンメッシュ"
+            it = QListWidgetItem(o.name)
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsEditable)
+            it.setCheckState(Qt.Checked if o.visible else Qt.Unchecked)
+            it.setToolTip(f"{kind}\n{o.info}")
+            self.list.addItem(it)
+        if 0 <= self.main.doc.current < self.list.count():
+            self.list.setCurrentRow(self.main.doc.current)
+        self._sync = False
+        self.current(self.list.currentRow())
+
+    def changed(self, it):
+        if self._sync:
+            return
+        i = self.list.row(it)
+        o = self.main.doc.objs[i]
+        if (it.checkState() == Qt.Checked) != o.visible:
+            self.main.doc.set_visible(i, it.checkState() == Qt.Checked)
+            self.main.refresh_view()
+        if it.text() != o.name:
+            self.main.doc.rename(i, it.text())
+
+    def current(self, row):
+        if self._sync:
+            return
+        if 0 <= row < len(self.main.doc.objs):
+            self.main.doc.current = row
+            o = self.main.doc.objs[row]
+            parts = [o.info] if o.info else []
+            if o.cloud is not None:
+                parts.append(f"点 {o.cloud.points:,}、角度 {o.cloud.step:g}° ごと、高さ {o.cloud.dz:g} mm ごと")
+            if o.mesh is not None:
+                parts.append(f"ポリゴン {len(o.mesh.faces):,} 面" + ("（閉じた立体）" if o.mesh.is_watertight else ""))
+            self.info.setText("\n".join(parts))
+        else:
+            self.info.setText("")
+
+    def delete(self):
+        row = self.list.currentRow()
+        if 0 <= row < len(self.main.doc.objs):
+            name = self.main.doc.objs[row].name
+            self.main.doc.remove(row, f"{name} を削除")
+            self.main.after_edit(f"{name} を削除しました（元に戻す：Ctrl+Z）")
+
+
+def ask_format(parent, title, choices):
+    """A small ファイル形式 window: one choice of several. Returns the key or None."""
+    d = QDialog(parent); d.setWindowTitle(title)
+    lay = QVBoxLayout(d)
+    grp = QButtonGroup(d)
+    for k, (key, label) in enumerate(choices):
+        rb = QRadioButton(label); rb.setProperty("key", key)
+        grp.addButton(rb); lay.addWidget(rb)
+        if k == 0:
+            rb.setChecked(True)
+    bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+    bb.button(QDialogButtonBox.Cancel).setText("キャンセル")
+    bb.accepted.connect(d.accept); bb.rejected.connect(d.reject)
+    lay.addWidget(bb)
+    if d.exec() != QDialog.Accepted:
+        return None
+    return grp.checkedButton().property("key")
