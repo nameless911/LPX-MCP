@@ -30,7 +30,7 @@ LPX-MCP/
 Dr.PICZA3 も DLL も使わずに、LPX-250 と直接話す MCP サーバー。中身は `tools/picza_sensei.py`、MCP の入り口は `tools/picza_sensei_mcp.py`。
 
 道具：
-- `status(port)`：9600 / 115200 のどちらにいても見つけて 9600 に戻し、機種と状態を返す（0 = 待機、1 = 動作中、32 = スキャン終了）
+- `status(port)`：9600 / 115200 のどちらにいても見つけて 9600 に戻し、機種と状態を返す（0 = 待機、1 = 動作中、32 = 通信エラーのビット。違う速さのバイトが届くと立つ）
 - `scan(height_mm, angle_pitch_deg, z_pitch_mm, port)`：回転スキャン。点群を `scans/` に PLY で保存し、やりとりを `captures/` に記録する。**実機が動く**。1°・1mm で約10分
 
 このフォルダで Claude Code を開くと、`.mcp.json` からサーバーが読み込まれる（最初に一度、使ってよいかを聞かれる）。ポートは `LPX_PORT`（既定は COM9）。

@@ -1,0 +1,11 @@
+{"t": 0.656539, "wall": "2026-12-15T19:30:39.179", "kind": "data", "dir": "host>dev", "n": 2, "hex": "1b 53", "ascii": "\\x1bS"}
+{"t": 2.969786, "wall": "2026-12-15T19:30:41.492", "kind": "data", "dir": "host>dev", "n": 2, "hex": "1b 53", "ascii": "\\x1bS"}
+{"t": 2.994429, "wall": "2026-12-15T19:30:41.516", "kind": "data", "dir": "dev>host", "n": 3, "hex": "33 32 3b", "ascii": "32;"}
+{"t": 2.994706, "wall": "2026-12-15T19:30:41.517", "kind": "data", "dir": "host>dev", "n": 12, "hex": "50 43 30 2c 35 30 2c 39 36 30 30 3b", "ascii": "PC0,50,9600;"}
+{"t": 3.010322, "wall": "2026-12-15T19:30:41.533", "kind": "baud", "device_baud": 9600, "previous": 115200, "cmd": "PC0,50,9600;"}
+{"t": 3.011518, "wall": "2026-12-15T19:30:41.534", "kind": "data", "dir": "host>dev", "n": 2, "hex": "1b 53", "ascii": "\\x1bS"}
+{"t": 3.046622, "wall": "2026-12-15T19:30:41.569", "kind": "data", "dir": "dev>host", "n": 2, "hex": "30 3b", "ascii": "0;"}
+{"t": 3.046809, "wall": "2026-12-15T19:30:41.569", "kind": "data", "dir": "host>dev", "n": 2, "hex": "46 3b", "ascii": "F;"}
+{"t": 3.067005, "wall": "2026-12-15T19:30:41.589", "kind": "data", "dir": "dev>host", "n": 13, "hex": "56 31 2e 37 20 4c 50 58 2d 32 35 30 3b", "ascii": "V1.7 LPX-250;"}
+{"t": 3.067153, "wall": "2026-12-15T19:30:41.589", "kind": "data", "dir": "host>dev", "n": 2, "hex": "1b 53", "ascii": "\\x1bS"}
+{"t": 3.097026, "wall": "2026-12-15T19:30:41.619", "kind": "data", "dir": "dev>host", "n": 2, "hex": "30 3b", "ascii": "0;"}

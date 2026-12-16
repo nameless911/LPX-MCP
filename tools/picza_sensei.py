@@ -110,6 +110,17 @@ class LPX:
         if st != 0:
             raise LPXError(f"status {st} after switching to {baud}")
 
+    def end_scan(self, timeout: float = 10.0) -> None:
+        """Send ESC C (end/stop scan) and wait for status 0."""
+        self._send(ESC + b"C")
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            time.sleep(0.2)
+            st = self.status()
+            if st == 0:
+                return
+        raise LPXError(f"status {st} after ESC C")
+
     def recover(self) -> str:
         """Find the scanner at 9600 or 115200 and leave it at 9600.
 
@@ -121,9 +132,11 @@ class LPX:
             time.sleep(0.05); self.p.read(65536)
             try:
                 st = self.status()
-            except LPXError:
+            except (LPXError, ValueError):   # wrong speed: silence or garbage
                 continue
             if baud != 9600:
+                if st == 1:          # left mid-scan: end it before switching
+                    self.end_scan()
                 self.set_baud(9600, 50, 0)
             return f"found at {baud} (status {st}), now 9600"
         raise LPXError("scanner does not answer ESC S at 9600 or 115200")
@@ -140,7 +153,8 @@ class LPX:
 
 
 def rotary_scan(lpx: LPX, height: int, pitch_a: int, pitch_z: int,
-                progress=print) -> tuple[list[int], list[tuple[int, list[int]]]]:
+                progress=print, should_stop=lambda: False,
+                ) -> tuple[list[int], list[tuple[int, list[int]]]]:
     """Run a rotary scan with Dr.PICZA3's sequence. Returns (header, rings)."""
     progress(lpx.recover())
     ident = lpx.query(b"F;")
@@ -166,21 +180,22 @@ def rotary_scan(lpx: LPX, height: int, pitch_a: int, pitch_z: int,
         words: list[int] = []
         t0 = time.time()
         for i in range(n_packets):
+            if should_stop():
+                progress(f"stopped by the user after {i} packets")
+                break
             words += lpx.packet()
             if (i + 1) % 25 == 0 or i + 1 == n_packets:
                 el = time.time() - t0
                 progress(f"packet {i + 1}/{n_packets}  {el:.0f}s  "
                          f"(~{el / (i + 1) * (n_packets - i - 1):.0f}s left)")
-        # wait for the scanner to finish (status 1 = busy, 32 = finished).
-        # It can stay busy for well over 20 s after the last packet.
-        for _ in range(600):
-            st = lpx.status()
-            if st != 1:
-                break
-            time.sleep(0.2)
-        progress(f"final status {st}")
+        # After the last packet the scanner stays busy (1) until the host ends
+        # the scan with ESC C; it is then 0 within about 0.5 s (2026-12-15).
+        # Waiting alone never ends it (5 min seen). Status 32 is not "finished"
+        # but an error bit: it appears when bytes arrive at the wrong speed.
+        lpx.end_scan()
+        progress("scan ended (ESC C), status 0")
     finally:
-        lpx.set_baud(9600, 50, 0)
+        lpx.recover()   # back to 9600 whatever state the scan was left in
     header = words[:HEADER_WORDS]
     rings = []
     data = words[HEADER_WORDS:]

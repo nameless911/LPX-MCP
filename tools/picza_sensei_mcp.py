@@ -51,7 +51,7 @@ def _open(port: str, tag: str) -> tuple[LPX, CaptureLog, pathlib.Path]:
 
 @server.tool()
 def status(port: str = DEFAULT_PORT) -> dict:
-    """Find the LPX-250 (at 9600 or 115200), leave it at 9600 and report its identity and status (0 = ready, 1 = busy, 32 = scan finished)."""
+    """Find the LPX-250 (at 9600 or 115200), leave it at 9600 and report its identity and status (0 = ready, 1 = busy, 32 = communication error bit)."""
     if not _busy.acquire(blocking=False):
         return {"error": "the scanner is busy with another call"}
     try:
