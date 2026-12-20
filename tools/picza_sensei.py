@@ -176,9 +176,10 @@ def rotary_scan(lpx: LPX, height: int, pitch_a: int, pitch_z: int,
             raise LPXError("scanner not ready before BS")
         lpx._send(b"BS;")
         per_ring = 1800 // pitch_a
-        ring_words = per_ring + 1
+        layout = ring_layout(sd, per_ring)
+        lead, ring_words, step = layout
         n_rings = -(-height // pitch_z) + 1     # the scanner rounds the top up (632/5 -> 128 rings)
-        total = HEADER_WORDS + n_rings * ring_words
+        total = HEADER_WORDS + lead + n_rings * ring_words
         n_packets = -(-total // 63)
         progress(f"scan started: {n_rings} rings x {per_ring} points, {n_packets} packets")
         words: list[int] = []
@@ -191,9 +192,8 @@ def rotary_scan(lpx: LPX, height: int, pitch_a: int, pitch_z: int,
             words += lpx.packet()
             if on_ring is not None:
                 while (delivered < n_rings
-                       and len(words) >= HEADER_WORDS + (delivered + 1) * ring_words):
-                    a = HEADER_WORDS + delivered * ring_words
-                    on_ring(delivered, words[a], words[a + 1:a + ring_words])
+                       and len(words) >= HEADER_WORDS + lead + (delivered + 1) * ring_words):
+                    on_ring(delivered, *split_ring(words[HEADER_WORDS:], delivered, layout))
                     delivered += 1
             if (i + 1) % 25 == 0 or i + 1 == n_packets:
                 el = time.time() - t0
@@ -208,13 +208,31 @@ def rotary_scan(lpx: LPX, height: int, pitch_a: int, pitch_z: int,
     finally:
         lpx.recover()   # back to 9600 whatever state the scan was left in
     header = words[:HEADER_WORDS]
-    rings = []
     data = words[HEADER_WORDS:]
-    for r in range(n_rings):
-        blk = data[r * ring_words:(r + 1) * ring_words]
-        if len(blk) == ring_words:
-            rings.append((blk[0], blk[1:]))
+    rings = [split_ring(data, r, layout) for r in range(n_rings)
+             if len(data) >= lead + (r + 1) * ring_words]
     return header, rings
+
+
+def ring_layout(sd: int, per_ring: int) -> tuple[int, int, int]:
+    """How the rings sit in the data: (words before the first ring, words per ring, values in a ring).
+
+    SD1 (the normal scan): every ring is its start angle and then its values (1 + 360 at PT5).
+    SD4 (the preview): one start angle for the whole scan, then the values ring after ring
+    with no start word between them (200 a ring at PT9; Dr.PICZA3's preview of
+    2026-12-15 and PICZA先生's of 2026-12-21 both repeat every 200 words).
+    """
+    return (1, per_ring, per_ring) if sd == 4 else (0, per_ring + 1, per_ring)
+
+
+def split_ring(data, r: int, layout) -> tuple[int, list[int]]:
+    """(start, values) of ring r in the data words after the header."""
+    lead, ring_words, n = layout
+    if lead:                                    # one start angle for every ring
+        a = lead + r * ring_words
+        return data[0], data[a:a + n]
+    a = r * ring_words
+    return data[a], data[a + 1:a + 1 + n]
 
 
 # Dr.PICZA3's プレビュー (captures/20261215-182130_preview.jsonl): the same rotary
