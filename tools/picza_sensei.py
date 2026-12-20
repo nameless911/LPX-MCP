@@ -110,15 +110,22 @@ class LPX:
         if st != 0:
             raise LPXError(f"status {st} after switching to {baud}")
 
-    def end_scan(self, timeout: float = 10.0) -> None:
-        """Send ESC C (end/stop scan) and wait for status 0."""
+    def end_scan(self, timeout: float = 10.0) -> int:
+        """Send ESC C (end/stop scan) and wait until the scanner is no longer busy.
+
+        After the last packet it is 0 within about 0.5 s. Stopped in the middle
+        (the preview stops above the object) it stays busy (1) for about 4 s and
+        then reports 32: Dr.PICZA3's preview sees the same and just switches back
+        to 9600 with PC0, after which the status is 0 (2026-12-15 and 2026-12-21
+        captures). So 32 here is the normal end of a stopped scan, not an error.
+        """
         self._send(ESC + b"C")
         t0 = time.time()
         while time.time() - t0 < timeout:
             time.sleep(0.2)
             st = self.status()
-            if st == 0:
-                return
+            if st in (0, 32):
+                return st
         raise LPXError(f"status {st} after ESC C")
 
     def recover(self) -> str:
@@ -203,8 +210,8 @@ def rotary_scan(lpx: LPX, height: int, pitch_a: int, pitch_z: int,
         # the scan with ESC C; it is then 0 within about 0.5 s (2026-12-15).
         # Waiting alone never ends it (5 min seen). Status 32 is not "finished"
         # but an error bit: it appears when bytes arrive at the wrong speed.
-        lpx.end_scan()
-        progress("scan ended (ESC C), status 0")
+        st = lpx.end_scan()
+        progress(f"scan ended (ESC C), status {st}")
     finally:
         lpx.recover()   # back to 9600 whatever state the scan was left in
     header = words[:HEADER_WORDS]
