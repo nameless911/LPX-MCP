@@ -54,6 +54,7 @@ class CaptureLog:
         self._f = open(path, "a", encoding="utf-8", buffering=1)
         self._lock = threading.Lock()
         self._t0 = time.perf_counter()
+        self.listeners = []          # callables given each record as it is written (e.g. a serial monitor)
 
     def write(self, kind: str, **fields) -> None:
         rec = {
@@ -65,6 +66,8 @@ class CaptureLog:
         line = json.dumps(rec, ensure_ascii=False)
         with self._lock:
             self._f.write(line + "\n")
+        for fn in self.listeners:
+            fn(rec)
 
     def data(self, direction: str, chunk: bytes) -> None:
         self.write("data", dir=direction, n=len(chunk), hex=chunk.hex(" "),

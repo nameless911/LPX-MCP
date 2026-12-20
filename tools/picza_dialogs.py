@@ -112,7 +112,7 @@ class ScanDialog(QDialog):
         self.main, self.st = main, main.st
         self.setWindowTitle("スキャンの設定")
         self.setModal(False)
-        self.resize(340, 560)
+        self.resize(380, 820)
         lay = QVBoxLayout(self)
 
         lay.addWidget(self.heading("方式"))
@@ -135,12 +135,36 @@ class ScanDialog(QDialog):
 
         lay.addWidget(self.heading("範囲"))
         self.height_mm = self.spin(1.0, MAX_HEIGHT_MM, 0.2, " mm")
+        self.b_preview = QPushButton("プレビュー")
+        prow = QHBoxLayout(); prow.addWidget(self.height_mm, 1); prow.addWidget(self.b_preview)
         form2 = QFormLayout()
-        form2.addRow("台から", self.height_mm)
+        form2.addRow("台から", prow)
         lay.addLayout(form2)
-        note = QLabel("台の上（0 mm）から、この高さまで測ります。")
-        note.setWordWrap(True)
-        lay.addWidget(note)
+        # side view of the preview (x across, z up) with the top of the scan range as a line to drag
+        self.profile = pg.PlotWidget()
+        self.profile.setMinimumHeight(220)
+        self.profile.setBackground(COLORS["menu"])
+        self.profile.setMenuEnabled(False)
+        self.profile.setMouseEnabled(False, False)
+        self.profile.hideButtons()
+        self.profile.setAspectLocked(True)
+        self.profile.showGrid(x=True, y=True, alpha=0.15)
+        self.profile.setLabel("left", "高さ", units="mm")
+        self.profile.setYRange(0, MAX_HEIGHT_MM)
+        self.profile.setXRange(-60, 60)
+        self.cloud_dots = pg.ScatterPlotItem(size=2, pen=None, brush=pg.mkBrush(COLORS["fg"]))
+        self.profile.addItem(self.cloud_dots)
+        self.range_fill = pg.LinearRegionItem(values=(0, 100), orientation="horizontal", movable=False,
+                                              brush=pg.mkBrush(30, 170, 90, 40), pen=pg.mkPen(None))
+        self.profile.addItem(self.range_fill)
+        self.top_line = pg.InfiniteLine(angle=0, movable=True, pen=pg.mkPen((30, 170, 90), width=2),
+                                        hoverPen=pg.mkPen((60, 210, 120), width=3), bounds=(1.0, MAX_HEIGHT_MM),
+                                        label="{value:.1f} mm", labelOpts={"position": 0.8, "color": (30, 170, 90)})
+        self.profile.addItem(self.top_line)
+        lay.addWidget(self.profile, 2)
+        self.note = QLabel("台の上（0 mm）から緑の線の高さまで測ります。「プレビュー」で形を見ると、高さを合わせてくれます。線はドラッグで動かせます。")
+        self.note.setWordWrap(True)
+        lay.addWidget(self.note)
 
         lay.addWidget(self.heading("見積もり"))
         self.lbl_est = QLabel("")
@@ -174,6 +198,8 @@ class ScanDialog(QDialog):
             self.ang: "角度のピッチ：1 周を何度ごとに測るか（0.2° 単位）",
             self.zp: "高さのピッチ：何 mm ごとに 1 周測るか（0.2 mm 単位）",
             self.height_mm: "台の上から、どの高さまで測るか（最大 406.4 mm）",
+            self.b_preview: "粗く速いスキャンで形と高さを見る（Dr.PICZA3 のプレビューと同じ。実機が動く。物の上を過ぎると自動で止まる）",
+            self.profile: "プレビューで見えた形（横から見たところ）。緑の線をドラッグして、測る高さを決める",
             self.lbl_est: "周の数・点の数・かかる時間の見込み（台が 1 周するのに約 4 秒として計算）",
             self.bar: "受け取ったパケットの数",
             self.logbox: "スキャナーとのやりとりの記録（全部は captures フォルダに残る）",
@@ -187,6 +213,9 @@ class ScanDialog(QDialog):
         self.b_start.clicked.connect(main.do_scan)
         self.b_stop.clicked.connect(main.do_stop)
         self.b_close.clicked.connect(self.close)
+        self.b_preview.clicked.connect(main.do_preview)
+        self.top_line.sigPositionChanged.connect(self.on_line)
+        self.height_mm.valueChanged.connect(self.show_range)
 
         self.ang.setValue(float(self.st.value("angle", 1.0)))
         self.zp.setValue(float(self.st.value("zpitch", 1.0)))
@@ -196,6 +225,43 @@ class ScanDialog(QDialog):
         for w in (self.ang, self.zp, self.height_mm):
             w.valueChanged.connect(self.on_values)
         self.on_values()
+        self.show_range()
+
+    # ------------------------------------------------------------ preview / range
+    def on_line(self):
+        """The green line was dragged: snap to the scanner's 0.2 mm and put it in the box."""
+        v = round(self.top_line.value() / 0.2) * 0.2
+        if abs(v - self.height_mm.value()) > 1e-6:
+            self.height_mm.setValue(v)
+
+    def show_range(self, *_):
+        h = self.height_mm.value()
+        self.top_line.setValue(h)              # on_line sees the same value and leaves the box alone
+        self.range_fill.setRegion((0, h))
+
+    def clear_preview(self):
+        self.cloud_dots.setData(x=[], y=[])
+
+    def add_preview_points(self, P):
+        """Points of the preview as they arrive (x, y, z mm): shown from the front (x, z)."""
+        if len(P):
+            pts = self.cloud_dots.data
+            xs = np.concatenate([pts["x"], P[:, 0]]) if len(pts) else P[:, 0]
+            ys = np.concatenate([pts["y"], P[:, 2]]) if len(pts) else P[:, 2]
+            self.cloud_dots.setData(x=xs, y=ys)
+            r = max(60.0, float(np.abs(xs).max()) * 1.15)
+            self.profile.setXRange(-r, r, padding=0)
+            self.profile.setYRange(0, max(float(ys.max()) * 1.25, self.height_mm.value() * 1.05, 40.0), padding=0)
+
+    def preview_done(self, top_mm, step_mm):
+        """Set the height to just above the object the preview found."""
+        if top_mm is None:
+            self.note.setText("プレビューでは何も見えませんでした。台の上に物があるか、置き場所を確かめてください。")
+            return
+        h = min(MAX_HEIGHT_MM, round((top_mm + step_mm) / 0.2) * 0.2)
+        self.height_mm.setValue(h)
+        self.note.setText(f"物のてっぺんは {top_mm:.0f}〜{top_mm + step_mm:.0f} mm のあたり。高さを {h:.1f} mm にしました。"
+                          "緑の線をドラッグして変えられます。")
 
     # the dialog has no status bar: show the hint of the hovered item at the bottom
     def eventFilter(self, obj, ev):
@@ -255,6 +321,8 @@ class ScanDialog(QDialog):
     def set_busy(self, busy, can_scan):
         self.b_start.setEnabled(can_scan)
         self.b_stop.setEnabled(busy)
+        self.b_preview.setEnabled(not self.main.busy)
+        self.top_line.setMovable(not self.main.busy)
         for w in (self.ang, self.zp, self.height_mm, self.preset):
             w.setEnabled(not busy)
         self.hint.setText(self.idle_hint())

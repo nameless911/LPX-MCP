@@ -153,7 +153,7 @@ class LPX:
 
 
 def rotary_scan(lpx: LPX, height: int, pitch_a: int, pitch_z: int,
-                progress=print, should_stop=lambda: False, on_ring=None,
+                progress=print, should_stop=lambda: False, on_ring=None, sd: int = 1,
                 ) -> tuple[list[int], list[tuple[int, list[int]]]]:
     """Run a rotary scan with Dr.PICZA3's sequence. Returns (header, rings).
 
@@ -171,7 +171,7 @@ def rotary_scan(lpx: LPX, height: int, pitch_a: int, pitch_z: int,
         lpx.command(b"AC0;")
         lpx.command(f"IW2,0,0,-1200,1800,{height},5120;".encode())
         lpx.command(f"PT{pitch_a},{pitch_z};".encode())
-        lpx.command(b"SD1;")
+        lpx.command(f"SD{sd};".encode())
         if lpx.status() != 0:
             raise LPXError("scanner not ready before BS")
         lpx._send(b"BS;")
@@ -186,7 +186,7 @@ def rotary_scan(lpx: LPX, height: int, pitch_a: int, pitch_z: int,
         delivered = 0
         for i in range(n_packets):
             if should_stop():
-                progress(f"stopped by the user after {i} packets")
+                progress(f"stopped after {i} packets")
                 break
             words += lpx.packet()
             if on_ring is not None:
@@ -215,6 +215,42 @@ def rotary_scan(lpx: LPX, height: int, pitch_a: int, pitch_z: int,
         if len(blk) == ring_words:
             rings.append((blk[0], blk[1:]))
     return header, rings
+
+
+# Dr.PICZA3's プレビュー (captures/20261215-182130_preview.jsonl): the same rotary
+# sequence over the whole height with PT9,40 (1.8 deg, 8 mm) and SD4; once rings
+# come back empty above the object it sends ESC C. That took 84 s for 120 mm.
+PREVIEW_PITCH = (9, 40)
+PREVIEW_SD = 4
+PREVIEW_EMPTY_RINGS = 2        # empty rings in a row that mean "above the object"
+
+
+def preview_scan(lpx: LPX, progress=print, should_stop=lambda: False, on_ring=None):
+    """A quick coarse rotary scan of the whole height that stops above the object.
+
+    Returns (rings, top_mm): top_mm is the height of the highest ring that saw
+    anything (None if no ring did).
+    """
+    pa, pz = PREVIEW_PITCH
+    state = {"empty": 0, "top": None}
+
+    def ring(i, start, vals):
+        hit = any(0 < v < NO_DATA for v in vals)
+        if hit:
+            state["top"] = i * pz * 0.2
+            state["empty"] = 0
+        elif state["top"] is not None:
+            state["empty"] += 1
+        if on_ring:
+            on_ring(i, start, vals)
+
+    def stop():
+        return should_stop() or state["empty"] >= PREVIEW_EMPTY_RINGS
+
+    full = round(406.4 / 0.2)
+    _, rings = rotary_scan(lpx, full, pa, pz, progress=progress, should_stop=stop,
+                           on_ring=ring, sd=PREVIEW_SD)
+    return rings, state["top"]
 
 
 def ring_points(i: int, start: int, vals, pitch_a: int, pitch_z: int):

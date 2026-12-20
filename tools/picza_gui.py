@@ -34,7 +34,8 @@ from seiton import build_menus, create_app  # noqa: E402
 from seiton.theme import COLORS  # noqa: E402
 
 from lpxlog import CaptureLog  # noqa: E402
-from picza_sensei import LPX, ring_points, rings_to_points, rotary_scan, write_ply  # noqa: E402
+from picza_sensei import (LPX, PREVIEW_PITCH, preview_scan, ring_points, rings_to_points,  # noqa: E402
+                          rotary_scan, write_ply)
 import picza_filters as pf  # noqa: E402
 import picza_icons as icons  # noqa: E402
 import picza_mesh as pm  # noqa: E402
@@ -42,6 +43,7 @@ from picza_doc import Document, Obj  # noqa: E402
 from picza_dialogs import (AbnormalDialog, CoordWindow, FilterDialog, MeshDialog, OptionsDialog,  # noqa: E402
                            PortDialog, ScanDialog, ScanListDock, ask_format, estimate, extra_css,
                            fmt_time, load_port, load_view_options)
+from picza_monitor import SerialMonitor  # noqa: E402
 from picza_view import View3D, inside  # noqa: E402
 
 # (name, shortcut, elevation, azimuth, icon): pyqtgraph puts the camera at azimuth 0 on +X, -90 on -Y
@@ -84,6 +86,7 @@ class Main(QMainWindow):
         self.bridge.finished.connect(self.on_finished)
         self.live = []                         # rings received so far in the running scan
         self.live_info = None                  # (n_rings, height_mm, z_pitch_mm) of the running scan
+        self.live_kind = "scan"                # scan / preview
         self.doc = Document()
         self.view_kind = "scan"                # スキャンデータ / ポリゴンメッシュ
         self.sel = {}                          # uid -> selected cells (scan) or vertices (mesh)
@@ -151,6 +154,7 @@ class Main(QMainWindow):
                 ("ポリゴンメッシュ", "作ったポリゴンメッシュを表示する"),
                 None,
                 ("スキャンリスト", "スキャンリストを表示する・隠す"),
+                ("シリアルモニタ", "スキャナーとやりとりしているバイトを、その場で流して見せる"),
                 ("オプション…", "表示の色と、裏面を表示するかを決める"),
             ]),
             ("選択", [
@@ -160,7 +164,7 @@ class Main(QMainWindow):
                 ("選んだ点を削除", "選んだ範囲の点（ポリゴンなら面）を消す"),
             ]),
             ("ヘルプ", [("使い方", "画面の読み方を下に出す")]),
-        ], shortcuts={"スキャン…": "F5", "状態を確認": "F6", "中止": "Esc", "フィルター…": "F7",
+        ], shortcuts={"スキャン…": "F5", "状態を確認": "F6", "中止": "Esc", "フィルター…": "F7", "シリアルモニタ": "F8",
                       "やり直し": "Ctrl+Y", "画面フィット": "Home", "平行投影": "T", "選んだ点を削除": "Del",
                       **{f"{n}から": k for n, k, *_ in VIEWS}}, handlers={
             "新規作成": self.new_doc,
@@ -194,6 +198,7 @@ class Main(QMainWindow):
             "スキャンデータ": lambda *_: self.set_kind("scan"),
             "ポリゴンメッシュ": lambda *_: self.set_kind("mesh"),
             "スキャンリスト": lambda *_: self.scanlist.setVisible(not self.scanlist.isVisible()),
+            "シリアルモニタ": self.open_monitor,
             "オプション…": self.open_options,
             **{n: (lambda *_, k=k: self.choose_tool(k)) for n, k, _ in TOOLS if k in ("rect", "ellipse", "polygon")},
             "選択を解除": self.clear_selection,
@@ -221,6 +226,7 @@ class Main(QMainWindow):
         self.addDockWidget(Qt.RightDockWidgetArea, self.scanlist)
         self.scanlist.visibilityChanged.connect(lambda v: self.acts["スキャンリスト"].setChecked(v))
         self.dialog = ScanDialog(self)
+        self.monitor = SerialMonitor(self)     # fed by every capture log, shown with 表示 → シリアルモニタ
         self.coord = None
         self.lbl_now = QLabel("")
         self.statusBar().addPermanentWidget(self.lbl_now)
@@ -735,7 +741,12 @@ class Main(QMainWindow):
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         cap = ROOT / "captures" / f"{stamp}_gui_{tag}.jsonl"
         log = CaptureLog(cap)
+        log.listeners.append(self.monitor.feed)
+        log.write("open", port=self.port, label=tag)
         return stamp, cap, log, LPX(self.port, log)
+
+    def open_monitor(self):
+        self.monitor.show(); self.monitor.raise_(); self.monitor.activateWindow()
 
     def open_port_settings(self):
         if self.busy:
@@ -777,7 +788,7 @@ class Main(QMainWindow):
                 QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes) != QMessageBox.Yes:
             return
         self.stop_flag.clear()
-        self.live, self.live_info = [], (n_rings, h * 0.2, pz * 0.2)
+        self.live, self.live_info, self.live_kind = [], (n_rings, h * 0.2, pz * 0.2), "scan"
         self.view3d.clear_live()
         self.dialog.bar.setRange(0, n_packets); self.dialog.bar.setValue(0)
         self.log(f"スキャンを始めます：{n_rings} 周、{n_packets} パケット")
@@ -812,6 +823,39 @@ class Main(QMainWindow):
                     "stopped": self.stop_flag.is_set(), "log": cap}
         self._run(work, scanning=True, doing="スキャン中…")
 
+    def do_preview(self):
+        """Dr.PICZA3's プレビュー: a coarse scan of the whole height that stops above the object."""
+        if self.busy:
+            return
+        if QMessageBox.question(
+                self.dialog, "プレビュー",
+                "台の上に測るものを置きましたか？\n\n粗いスキャン（1.8°・8 mm ごと）で形と高さを見ます。"
+                "物の上を過ぎると自動で止まります（高さ 120 mm の物で 1 分半ほど）。実機が動きます。",
+                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes) != QMessageBox.Yes:
+            return
+        pa, pz = PREVIEW_PITCH
+        self.stop_flag.clear()
+        self.live, self.live_info, self.live_kind = [], (52, 406.4, pz * 0.2), "preview"
+        self.view3d.clear_live()
+        self.dialog.clear_preview()
+        self.dialog.bar.setRange(0, 0)               # unknown length: it stops at the object's top
+        self.log("プレビューを始めます")
+        msg = self.bridge.message
+
+        def on_ring(i, start, vals):
+            self.bridge.ring.emit(i, np.asarray(ring_points(i, start, vals, pa, pz), np.float32).reshape(-1, 3))
+
+        def work():
+            stamp, cap, log, lpx = self._open("preview")
+            try:
+                rings, top = preview_scan(lpx, progress=lambda t: None if t.startswith("packet ") else msg.emit(t),
+                                          should_stop=self.stop_flag.is_set, on_ring=on_ring)
+            finally:
+                lpx.close(); log.close()
+            return {"kind": "preview", "top": top, "rings": len(rings), "stopped": self.stop_flag.is_set(),
+                    "log": cap}
+        self._run(work, scanning=True, doing="プレビュー中…")
+
     def do_stop(self):
         if self.busy:
             self.stop_flag.set()
@@ -824,7 +868,8 @@ class Main(QMainWindow):
     def _live_text(self):
         if not self.live or not self.live_info:
             return ""
-        return f"　{len(self.live)}/{self.live_info[0]} 周・{sum(len(p) for p in self.live):,} 点"
+        rings = f"{len(self.live)} 周" if self.live_kind == "preview" else f"{len(self.live)}/{self.live_info[0]} 周"
+        return f"　{rings}・{sum(len(p) for p in self.live):,} 点"
 
     def on_ring(self, i, pts):
         """A ring has arrived: show everything received so far, the new ring in green."""
@@ -832,17 +877,29 @@ class Main(QMainWindow):
             return
         self.live.append(pts)
         first = len(self.live) == 1 and not self.doc.objs
+        preview = self.live_kind == "preview"
         self.view3d.set_live(np.vstack(self.live), newest=pts,
-                             frame=(self.live_info[1],) if first else None)
+                             frame=(150.0 if preview else self.live_info[1],) if first else None)
+        if preview:
+            self.dialog.add_preview_points(pts)
         z = i * self.live_info[2]
-        self.lbl_now.setText(f"スキャン中　高さ {z:.1f} mm" + self._live_text())
+        self.lbl_now.setText(f"{'プレビュー' if preview else 'スキャン'}中　高さ {z:.1f} mm" + self._live_text())
 
     def on_finished(self, r):
         self.set_busy(False)
         self.scanning = False
         self.lbl_now.setText("")
-        self.view3d.clear_live()
+        if self.dialog.bar.maximum() == 0:     # the preview's busy bar: stop the animation
+            self.dialog.bar.setRange(0, 1); self.dialog.bar.setValue(1)
+        if not (isinstance(r, dict) and r.get("kind") == "preview"):
+            self.view3d.clear_live()           # a preview stays on screen until the next scan
         self.live, self.live_info = [], None
+        if isinstance(r, dict) and r.get("kind") == "preview":
+            self.dialog.preview_done(r["top"], PREVIEW_PITCH[1] * 0.2)
+            self.log("プレビューを中止しました" if r["stopped"] else
+                     (f"プレビューが終わりました：物のてっぺんは {r['top']:.0f} mm あたり" if r["top"] is not None
+                      else "プレビューが終わりました：何も見えませんでした"))
+            return
         if isinstance(r, Exception):
             self.log(f"うまくいきませんでした：{r}")
             self.statusBar().showMessage(f"うまくいきませんでした：{r}", 15000)
