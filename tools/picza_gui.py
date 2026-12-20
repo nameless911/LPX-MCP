@@ -36,6 +36,7 @@ from seiton.theme import COLORS  # noqa: E402
 from lpxlog import CaptureLog  # noqa: E402
 from picza_sensei import (LPX, PREVIEW_PITCH, preview_scan, ring_points, rings_to_points,  # noqa: E402
                           rotary_scan, write_ply)
+import picza_autosave as autosave  # noqa: E402
 import picza_filters as pf  # noqa: E402
 import picza_icons as icons  # noqa: E402
 import picza_mesh as pm  # noqa: E402
@@ -240,8 +241,74 @@ class Main(QMainWindow):
         self._hover_at = None
         app.styleHints().colorSchemeChanged.connect(lambda *_: self.apply_icons())
         self.apply_icons()
+        # 自動保存: the scan list is written to autosave/ whenever it changes (a scan read in, an edit)
+        self.autosave_path = pathlib.Path(os.environ.get("PICZA_AUTOSAVE", ROOT / "autosave" / "session.npz"))
+        self._saved_sig = self._doc_sig()
+        self._saving = threading.Lock()
+        self._autosave_on = False              # off until the restore question at start is answered
         self.set_busy(False)
         self.after_edit(None)
+
+    # ------------------------------------------------------------ 自動保存
+    def _doc_sig(self):
+        """Objects are never changed in place, so their ids say whether anything changed."""
+        return tuple(id(o) for o in self.doc.objs), self.doc.current
+
+    def autosave_now(self):
+        sig = self._doc_sig()
+        if not self._autosave_on or sig == self._saved_sig:
+            return
+        if not self._saving.acquire(blocking=False):   # still writing the last one: catch up afterwards
+            QTimer.singleShot(500, self.autosave_now)
+            return
+        self._saved_sig = sig
+        objs, cur = list(self.doc.objs), self.doc.current
+        if not objs:                           # nothing open: nothing to bring back
+            self.autosave_path.unlink(missing_ok=True)
+            self._saving.release()
+            return
+        arrays = autosave.snapshot(objs, cur)
+
+        def work():
+            try:
+                autosave.write(self.autosave_path, arrays)
+            except Exception as e:  # noqa: BLE001
+                self._saved_sig = None         # write again on the next change
+                self.bridge.message.emit(f"自動保存できませんでした：{e}")
+            finally:
+                self._saving.release()
+        threading.Thread(target=work, daemon=True).start()
+
+    def offer_restore(self):
+        """At start: bring back what was open when PICZA先生 last stopped without closing normally."""
+        p = self.autosave_path
+        if p.exists():
+            when = datetime.datetime.fromtimestamp(p.stat().st_mtime).strftime("%m/%d %H:%M")
+            try:
+                objs, cur = autosave.read(p)
+            except Exception as e:  # noqa: BLE001
+                objs, cur = [], -1
+                self.log(f"自動保存を読めませんでした：{e}")
+            if objs and QMessageBox.question(
+                    self, "自動保存から戻す",
+                    f"前回閉じる前の作業が自動保存されています（{when}、{len(objs)} 件）。\n"
+                    "スキャンリストに戻しますか？\n\n「いいえ」なら、その自動保存は session.prev.npz に移します。") \
+                    == QMessageBox.Yes:
+                for o in objs:
+                    self.doc.add(o, "自動保存から戻す")
+                self.doc.current = cur
+                self._saved_sig = self._doc_sig()
+                kind = "scan" if any(o.cloud is not None for o in objs) else "mesh"
+                self.view_kind = kind
+                self.acts["スキャンデータ" if kind == "scan" else "ポリゴンメッシュ"].setChecked(True)
+                self.after_edit(f"自動保存（{when}）から {len(objs)} 件戻しました", keep_view=False)
+            else:
+                os.replace(p, p.with_name("session.prev.npz"))
+        self._autosave_on = True
+        self.autosave_now()                    # files opened from the command line
+        self.autosave_timer = QTimer(self)     # also every 30 s, for changes that skip after_edit (rename, show / hide)
+        self.autosave_timer.timeout.connect(self.autosave_now)
+        self.autosave_timer.start(autosave.INTERVAL_S * 1000)
 
     # ------------------------------------------------------------ building
     def _group(self, names):
@@ -355,6 +422,7 @@ class Main(QMainWindow):
         self.acts["やり直し"].setEnabled(bool(self.doc.redo_stack))
         if message:
             self.statusBar().showMessage(message, 8000)
+        self.autosave_now()
 
     # for the filter window: the current scan
     @property
@@ -933,6 +1001,9 @@ class Main(QMainWindow):
         if self.doc.dirty and QMessageBox.question(self, "PICZA先生", "保存していない変更があります。閉じますか？") != QMessageBox.Yes:
             e.ignore()
             return
+        self._autosave_on = False              # closed on purpose: nothing to bring back next time
+        with self._saving:
+            self.autosave_path.unlink(missing_ok=True)
         e.accept()
 
 
@@ -943,6 +1014,7 @@ def main():
     win.show()
     for p in sys.argv[1:]:
         win.load(p)
+    QTimer.singleShot(0, win.offer_restore)
     return app.exec()
 
 
