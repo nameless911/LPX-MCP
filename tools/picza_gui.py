@@ -16,6 +16,7 @@ from __future__ import annotations
 import datetime
 import os
 import pathlib
+import queue
 import re
 import sys
 import threading
@@ -71,6 +72,7 @@ class Bridge(QObject):
     progress = Signal(int, int)
     ring = Signal(int, object)     # ring index, its points (N x 3 mm) as they arrive
     finished = Signal(object)      # dict or Exception
+    loaded = Signal(object, object)  # path, (objects, faces, kind) or Exception: a file read off the GUI thread
 
 
 class Main(QMainWindow):
@@ -85,6 +87,9 @@ class Main(QMainWindow):
         self.bridge.progress.connect(self.on_progress)
         self.bridge.ring.connect(self.on_ring)
         self.bridge.finished.connect(self.on_finished)
+        self.bridge.loaded.connect(self.on_loaded)
+        self.loading = 0                       # files still being read
+        self._load_q = None                    # files to read, in order, by one worker thread
         self.live = []                         # rings received so far in the running scan
         self.live_info = None                  # (n_rings, height_mm, z_pitch_mm) of the running scan
         self.live_kind = "scan"                # scan / preview
@@ -451,30 +456,67 @@ class Main(QMainWindow):
             self.load(p)
 
     def load(self, path):
+        """Read a file on a worker thread (big scans took a second with the screen frozen); add it when read."""
         path = pathlib.Path(path)
-        try:
-            first = not self.doc.objs
-            ext = path.suffix.lower()
-            if ext == ".pij":
-                scans = pf.read_pij_scans(path)
-                for k, P in enumerate(scans):
-                    name = path.stem + (f" #{k + 1}" if len(scans) > 1 else "")
-                    c = pf.to_grid(P, name)
-                    self.doc.add(Obj(name, cloud=c, info=f"Dr.PICZA3 のファイル {path.name}（{k + 1}/{len(scans)}）"),
-                                 f"{name} を開く")
-            elif ext in (".stl", ".obj") or (ext == ".ply" and self._ply_has_faces(path)):
-                import trimesh
-                m = trimesh.load(path, force="mesh")
-                self.doc.add(Obj(path.stem, mesh=m, info=f"ファイル {path.name}"), f"{path.stem} を開く")
-                self.view_kind = "mesh"
-                self.acts["ポリゴンメッシュ"].setChecked(True)
-            else:
-                c = pf.load(path)
-                self.doc.add(Obj(path.stem, cloud=c, info=f"ファイル {path.name}"), f"{path.stem} を開く")
-            self.doc.dirty = False
-            self.after_edit(f"開きました：{path.name}", keep_view=not first)
-        except Exception as e:  # noqa: BLE001
-            self.statusBar().showMessage(f"開けませんでした：{path.name}（{e}）", 12000)
+        self.loading += 1
+        self._loading_text()
+
+        if self._load_q is None:
+            self._load_q = queue.Queue()
+
+            def work():                        # one thread, so files land in the scan list in the order opened
+                while True:
+                    p = self._load_q.get()
+                    try:
+                        self.bridge.loaded.emit(p, self._read_file(p))
+                    except Exception as e:  # noqa: BLE001
+                        self.bridge.loaded.emit(p, e)
+            threading.Thread(target=work, daemon=True).start()
+        self._load_q.put(path)
+
+    def _read_file(self, path):
+        """Worker thread: the objects in a file, and the display faces of its scans (the slow part)."""
+        ext = path.suffix.lower()
+        if ext == ".pij":
+            scans = pf.read_pij_scans(path)
+            objs = []
+            for k, P in enumerate(scans):
+                name = path.stem + (f" #{k + 1}" if len(scans) > 1 else "")
+                objs.append(Obj(name, cloud=pf.to_grid(P, name),
+                                info=f"Dr.PICZA3 のファイル {path.name}（{k + 1}/{len(scans)}）"))
+            kind = "scan"
+        elif ext in (".stl", ".obj") or (ext == ".ply" and self._ply_has_faces(path)):
+            import trimesh
+            objs, kind = [Obj(path.stem, mesh=trimesh.load(path, force="mesh"), info=f"ファイル {path.name}")], "mesh"
+        else:
+            objs, kind = [Obj(path.stem, cloud=pf.load(path), info=f"ファイル {path.name}")], "scan"
+        faces = {(o.uid, id(o.cloud)): pm.grid_faces(o.cloud) for o in objs if o.cloud is not None}
+        return objs, faces, kind
+
+    def on_loaded(self, path, r):
+        self.loading -= 1
+        if isinstance(r, Exception):
+            self.statusBar().showMessage(f"開けませんでした：{path.name}（{r}）", 12000)
+            self._loading_text()
+            return
+        objs, faces, kind = r
+        first = not self.doc.objs
+        was_dirty = self.doc.dirty
+        for o in objs:
+            self.doc.add(o, f"{o.name} を開く")
+        self.doc.dirty = was_dirty             # opening a file is not an unsaved change
+        self._faces.update(faces)
+        if kind == "mesh":
+            self.view_kind = "mesh"
+            self.acts["ポリゴンメッシュ"].setChecked(True)
+        self.after_edit(f"開きました：{path.name}", keep_view=not first)
+        self._loading_text()
+
+    def _loading_text(self):
+        if self.loading:
+            self.lbl_now.setText(f"読み込み中…（あと {self.loading} 件）")
+        elif self.lbl_now.text().startswith("読み込み中"):
+            self.lbl_now.setText("")
 
     @staticmethod
     def _ply_has_faces(path):

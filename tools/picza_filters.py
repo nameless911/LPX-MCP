@@ -65,7 +65,15 @@ def read_ply(path) -> np.ndarray:
                 n = int(line.split()[2])
             if line.strip() == "end_header":
                 break
-        return np.loadtxt(f, max_rows=n).reshape(-1, 3)
+        # in pieces: one loadtxt over a big file holds the GIL until it is done, freezing the screen
+        # when it runs on a worker thread
+        parts, left = [], n
+        while left > 0:
+            part = np.loadtxt(f, max_rows=min(left, 20000), ndmin=2)
+            if not len(part):
+                break
+            parts.append(part[:, :3]); left -= len(part)
+        return np.concatenate(parts) if parts else np.zeros((0, 3))
 
 
 def read_pij_scans(path) -> list[np.ndarray]:
