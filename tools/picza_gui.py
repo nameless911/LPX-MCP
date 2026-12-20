@@ -35,7 +35,7 @@ from seiton import build_menus, create_app  # noqa: E402
 from seiton.theme import COLORS  # noqa: E402
 
 from lpxlog import CaptureLog  # noqa: E402
-from picza_sensei import (LPX, PREVIEW_PITCH, preview_scan, ring_points, rings_to_points,  # noqa: E402
+from picza_sensei import (LPX, PREVIEW_PITCH, plane_points, plane_scan, preview_scan, ring_points, rings_to_points,  # noqa: E402
                           rotary_scan, write_ply)
 import picza_autosave as autosave  # noqa: E402
 import picza_filters as pf  # noqa: E402
@@ -43,8 +43,8 @@ import picza_icons as icons  # noqa: E402
 import picza_mesh as pm  # noqa: E402
 from picza_doc import Document, Obj  # noqa: E402
 from picza_dialogs import (AbnormalDialog, CoordWindow, FilterDialog, MeshDialog, OptionsDialog,  # noqa: E402
-                           PortDialog, ScanDialog, ScanListDock, ask_format, estimate, extra_css,
-                           fmt_time, load_port, load_view_options)
+                           PortDialog, ScanDialog, plane_estimate, ScanListDock, ask_format, estimate, extra_css,
+                           fmt_time, load_negative, load_port, load_view_options)
 from picza_monitor import SerialMonitor  # noqa: E402
 from picza_view import View3D, inside  # noqa: E402
 
@@ -458,6 +458,7 @@ class Main(QMainWindow):
     def load(self, path):
         """Read a file on a worker thread (big scans took a second with the screen frozen); add it when read."""
         path = pathlib.Path(path)
+        self._neg_on_load = load_negative()      # read here: QSettings belongs to the GUI thread
         self.loading += 1
         self._loading_text()
 
@@ -489,7 +490,7 @@ class Main(QMainWindow):
             import trimesh
             objs, kind = [Obj(path.stem, mesh=trimesh.load(path, force="mesh"), info=f"ファイル {path.name}")], "mesh"
         else:
-            objs, kind = [Obj(path.stem, cloud=pf.load(path), info=f"ファイル {path.name}")], "scan"
+            objs, kind = [Obj(path.stem, cloud=pf.load(path, self._neg_on_load), info=f"ファイル {path.name}")], "scan"
         faces = {(o.uid, id(o.cloud)): pm.grid_faces(o.cloud) for o in objs if o.cloud is not None}
         return objs, faces, kind
 
@@ -864,11 +865,15 @@ class Main(QMainWindow):
             return
         d = PortDialog(self, self.port)
         if d.exec() == QDialog.Accepted:
+            was = load_negative()
             p = d.apply()
-            if p:
+            if p and p != self.port:
                 self.port = p
                 self.lbl_port.setText(p)
                 self.log(f"通信ポートを {p} にしました")
+            if load_negative() != was:
+                self.log("軸の向こう側の点（負の半径）を" + ("使います" if load_negative() else "使いません（今までどおり）")
+                         + "。これから取るスキャンと開くファイルから変わります")
 
     def do_status(self):
         if self.busy:
@@ -887,6 +892,8 @@ class Main(QMainWindow):
     def do_scan(self):
         if self.busy:
             return
+        if self.dialog.is_plane():
+            return self.do_plane_scan()
         h, pa, pz = self.dialog.settings_units()
         if 1800 % pa:
             return
@@ -914,8 +921,10 @@ class Main(QMainWindow):
             else:
                 msg.emit(text)
 
+        neg = load_negative()
+
         def on_ring(i, start, vals):        # scanner thread -> main thread
-            self.bridge.ring.emit(i, np.asarray(ring_points(i, start, vals, pa, pz), np.float32).reshape(-1, 3))
+            self.bridge.ring.emit(i, np.asarray(ring_points(i, start, vals, pa, pz, neg), np.float32).reshape(-1, 3))
 
         def work():
             stamp, cap, log, lpx = self._open("scan")
@@ -924,14 +933,69 @@ class Main(QMainWindow):
                                             should_stop=self.stop_flag.is_set, on_ring=on_ring)
             finally:
                 lpx.close(); log.close()
-            pts = rings_to_points(rings, pa, pz)
+            pts = rings_to_points(rings, pa, pz, neg)
             out = ROOT / "scans" / f"{stamp}_rotary.ply"
             out.parent.mkdir(exist_ok=True)
             write_ply(out, pts)
             return {"kind": "scan", "ply": out, "pts": pts, "rings": len(rings), "stamp": stamp,
                     "cond": f"回転スキャン：高さ 0〜{h * 0.2:.1f} mm、角度 {pa * 0.2:g}°・高さ {pz * 0.2:g} mm ごと",
-                    "stopped": self.stop_flag.is_set(), "log": cap}
+                    "stopped": self.stop_flag.is_set(), "log": cap,
+                    # with negative radii the grid comes from the rings (each value at its own laser angle)
+                    "cloud": pf.from_rings(rings, pa, pz, True) if neg else None}
         self._run(work, scanning=True, doing="スキャン中…")
+
+    def do_plane_scan(self):
+        """Dr.PICZA3's 平面スキャン: the table stops at each face's angle and the sensor climbs."""
+        w, px, h, pz, angles = self.dialog.plane_settings()
+        n_rows, per_row, n_packets, sec = plane_estimate(h, w, px, pz, len(angles))
+        if QMessageBox.question(
+                self.dialog, "平面スキャン",
+                f"台の上に測るものを置きましたか？\n\n幅 {self.dialog.width_mm.value():.0f} mm、高さ 0〜{h * 0.2:.1f} mm、"
+                f"横 {px * 25.4 / 160:.2f} mm・高さ {pz * 0.2:.1f} mm ごと\n"
+                f"{len(angles)} 面（台 {'、'.join(f'{a * 0.2:g}°' for a in angles)}）、{fmt_time(sec)}。実機が動きます。",
+                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes) != QMessageBox.Yes:
+            return
+        self.stop_flag.clear()
+        self.live, self.live_info, self.live_kind = [], (n_rows * len(angles), h * 0.2, pz * 0.2), "plane"
+        self.view3d.clear_live()
+        total = n_packets * len(angles)
+        self.dialog.bar.setRange(0, total); self.dialog.bar.setValue(0)
+        self.log(f"平面スキャンを始めます：{len(angles)} 面、1 面 {n_rows} 行・{n_packets} パケット")
+        msg = self.bridge.message
+
+        def progress(text):
+            m = re.match(r"face (\d+): packet (\d+)/(\d+)\s+(\d+)s\s+\(~(\d+)s left\)", text)
+            if m:
+                f, i, n, el, left = map(int, m.groups())
+                self.bridge.progress.emit((f - 1) * n + i, total)
+            else:
+                msg.emit(text)
+
+        def on_row(f, i, start, vals):
+            pts = plane_points(angles[f], [(start, vals)], px, pz)
+            P = np.asarray(pts, np.float32).reshape(-1, 3)
+            P[:, 2] += i * pz * 25.4 / 127           # plane_points numbered this single row 0
+            self.bridge.ring.emit(i, P)
+
+        def work():
+            stamp, cap, log, lpx = self._open("plane")
+            try:
+                faces = plane_scan(lpx, w, h, px, pz, angles, progress=progress,
+                                   should_stop=self.stop_flag.is_set, on_row=on_row)
+            finally:
+                lpx.close(); log.close()
+            pts = []
+            for a, _, rows in faces:
+                pts += plane_points(a, rows, px, pz)
+            out = ROOT / "scans" / f"{stamp}_plane.ply"
+            out.parent.mkdir(exist_ok=True)
+            write_ply(out, pts)
+            return {"kind": "scan", "ply": out, "pts": pts, "rings": sum(len(r) for _, _, r in faces),
+                    "unit": "行", "stamp": stamp,
+                    "cond": (f"平面スキャン：{len(faces)} 面、幅 {2 * w * 25.4 / 160:.0f} mm、高さ 0〜{h * 0.2:.1f} mm、"
+                             f"横 {px * 25.4 / 160:.2f} mm・高さ {pz * 0.2:g} mm ごと"),
+                    "stopped": self.stop_flag.is_set(), "log": cap, "cloud": None}
+        self._run(work, scanning=True, doing="平面スキャン中…")
 
     def do_preview(self):
         """Dr.PICZA3's プレビュー: a coarse scan of the whole height that stops above the object."""
@@ -952,8 +1016,10 @@ class Main(QMainWindow):
         self.log("プレビューを始めます")
         msg = self.bridge.message
 
+        neg = load_negative()
+
         def on_ring(i, start, vals):
-            self.bridge.ring.emit(i, np.asarray(ring_points(i, start, vals, pa, pz), np.float32).reshape(-1, 3))
+            self.bridge.ring.emit(i, np.asarray(ring_points(i, start, vals, pa, pz, neg), np.float32).reshape(-1, 3))
 
         def work():
             stamp, cap, log, lpx = self._open("preview")
@@ -978,7 +1044,8 @@ class Main(QMainWindow):
     def _live_text(self):
         if not self.live or not self.live_info:
             return ""
-        rings = f"{len(self.live)} 周" if self.live_kind == "preview" else f"{len(self.live)}/{self.live_info[0]} 周"
+        unit = "行" if self.live_kind == "plane" else "周"
+        rings = f"{len(self.live)} 周" if self.live_kind == "preview" else f"{len(self.live)}/{self.live_info[0]} {unit}"
         return f"　{rings}・{sum(len(p) for p in self.live):,} 点"
 
     def on_ring(self, i, pts):
@@ -1026,11 +1093,13 @@ class Main(QMainWindow):
             self.after_edit(f"ポリゴンメッシュを作りました（{faces:,} 面" + ("、閉じた立体" if r["solid"] and closed else "") + "）")
         else:
             self.log(f"{'中止しました' if r['stopped'] else 'スキャンが終わりました'}："
-                     f"{r['rings']} 周、{len(r['pts']):,} 点　保存：{r['ply'].name}")
+                     f"{r['rings']} {r.get('unit', '周')}、{len(r['pts']):,} 点　保存：{r['ply'].name}")
             if len(r["pts"]):
                 name = f"スキャン {r['stamp'][9:11]}:{r['stamp'][11:13]}:{r['stamp'][13:15]}"
                 first = not self.doc.objs
-                self.doc.add(Obj(name, cloud=pf.to_grid(r["pts"], name), info=r["cond"]), "スキャン")
+                cloud = r["cloud"] if r.get("cloud") is not None else pf.to_grid(r["pts"], name)
+                cloud.name = name
+                self.doc.add(Obj(name, cloud=cloud, info=r["cond"]), "スキャン")
                 self.view_kind = "scan"
                 self.acts["スキャンデータ"].setChecked(True)
                 self.after_edit(f"スキャンをスキャンリストに加えました：{name}", keep_view=not first)

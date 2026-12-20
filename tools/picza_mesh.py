@@ -56,6 +56,9 @@ def grid_faces(c: pf.Cloud, keep: np.ndarray | None = None):
     i, j = np.meshgrid(np.arange(nz - 1), np.arange(na), indexing="ij")
     j2 = (j + 1) % na
     quad = ok[i, j] & ok[i, j2] & ok[i + 1, j] & ok[i + 1, j2]
+    far = c.G < 0                                # across the axis: a face never joins the two sides
+    if far.any():
+        quad &= (far[i, j] == far[i, j2]) & (far[i, j] == far[i + 1, j]) & (far[i, j] == far[i + 1, j2])
     if keep is not None:
         quad &= keep
     a, b, cc, d = (i * na + j)[quad], (i * na + j2)[quad], ((i + 1) * na + j)[quad], ((i + 1) * na + j2)[quad]
@@ -104,6 +107,9 @@ def remove_abnormal_faces(c: pf.Cloud, angle_deg: float = 80.0, max_edge_mm: flo
     i, j = np.meshgrid(np.arange(nz - 1), np.arange(na), indexing="ij")
     j2 = (j + 1) % na
     quad = ok[i, j] & ok[i, j2] & ok[i + 1, j] & ok[i + 1, j2]
+    far = c.G < 0
+    if far.any():                                # as grid_faces: no faces across the axis
+        quad &= (far[i, j] == far[i, j2]) & (far[i, j] == far[i + 1, j]) & (far[i, j] == far[i + 1, j2])
     good = quad & ~bad
     used = np.zeros_like(ok)
     for di, dj in ((0, 0), (0, 1), (1, 0), (1, 1)):
@@ -168,7 +174,7 @@ def _cap_points(c: pf.Cloud, cell: float):
         x, y = r[ok] * np.cos(th[ok]), r[ok] * np.sin(th[ok])
         from matplotlib.path import Path
         ring = Path(np.c_[x, y])
-        R = float(np.nanmax(r))
+        R = float(np.nanmax(np.abs(r)))
         g = np.arange(-R, R + cell, cell)
         X, Y = np.meshgrid(g, g)
         inside = ring.contains_points(np.c_[X.ravel(), Y.ravel()], radius=-cell)
@@ -198,7 +204,7 @@ def make_mesh(c: pf.Cloud, gap: float = 0.5, detail: float = 0.7, solid: bool = 
     if len(P) < 100:
         raise ValueError("点が少なすぎます")
     progress("法線を推定しています")
-    cell = max(c.dz, float(np.nanmedian(c.G)) * np.radians(c.step))
+    cell = max(c.dz, float(np.nanmedian(np.abs(c.G))) * np.radians(c.step))
     pc = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(P))
     pc.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=cell * 4, max_nn=30))
     N = np.asarray(pc.normals).copy()

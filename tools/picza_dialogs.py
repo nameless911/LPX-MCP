@@ -35,7 +35,8 @@ from seiton.theme import COLORS  # noqa: E402
 
 import picza_filters as pf  # noqa: E402
 import picza_mesh as pm  # noqa: E402
-from picza_sensei import HEADER_WORDS  # noqa: E402
+from picza_sensei import HEADER_WORDS, plane_units  # noqa: E402
+from PySide6.QtWidgets import QSpinBox  # noqa: E402
 from picza_view import DEFAULT_COLORS  # noqa: E402
 
 SEC_PER_TURN = 4.05          # one table turn, whatever the angle pitch (measured 2026-12-15)
@@ -59,6 +60,19 @@ def estimate(height, pa, pz):
     n_rings = -(-height // pz) + 1
     n_packets = -(-(HEADER_WORDS + n_rings * (1800 // pa + 1)) // 63)
     return n_rings, n_packets, n_rings * SEC_PER_TURN + 10
+
+
+SEC_PER_PLANE_ROW = 1.45     # one row of a plane scan (Dr.PICZA3 and PICZA先生 2026-12-21: 16 rows in 26 s, 31 in 41 s)
+SEC_PER_FACE = 5.0           # turning the table, BS and AC1 around each face
+MAX_PLANE_WIDTH_MM = 230.0   # Dr.PICZA3's default (widest) plane width
+
+
+def plane_estimate(height, half_width, pitch_x, pitch_z, faces):
+    """(rows, points per row after thinning, packets per face, seconds) of a plane scan."""
+    n_rows = -(-height // pitch_z) + 1
+    per_row = 2 * half_width + 1
+    n_packets = -(-(HEADER_WORDS + n_rows * (per_row + 1)) // 63)
+    return n_rows, -(-per_row // pitch_x), n_packets, faces * (n_rows * SEC_PER_PLANE_ROW + SEC_PER_FACE)
 
 
 def fmt_time(sec):
@@ -116,9 +130,26 @@ class ScanDialog(QDialog):
         lay = QVBoxLayout(self)
 
         lay.addWidget(self.heading("方式"))
-        mode = QLabel("回転スキャン（台を回し、センサーが上へ進む）")
-        mode.setWordWrap(True)
-        lay.addWidget(self.haze(mode))
+        self.r_rotary = QRadioButton("回転スキャン（台を回し、センサーが上へ進む）")
+        self.r_plane = QRadioButton("平面スキャン（台を止めて面ごとに、センサーが上へ進む）")
+        self.mode_group = QButtonGroup(self)
+        mbox = QWidget(); mlay = QVBoxLayout(mbox); mlay.setContentsMargins(0, 0, 0, 0)
+        for i, b in enumerate((self.r_rotary, self.r_plane)):
+            self.mode_group.addButton(b, i); mlay.addWidget(b)
+        lay.addWidget(self.haze(mbox))
+
+        # plane scan only: width, lateral pitch, faces and the first face's angle
+        self.plane_box = QWidget()
+        pform = QFormLayout(self.plane_box); pform.setContentsMargins(0, 0, 0, 0)
+        self.width_mm = self.spin(2.0, MAX_PLANE_WIDTH_MM, 1.0, " mm")
+        self.xp = self.spin(0.2, 20.0, 0.2, " mm")
+        self.faces = QSpinBox(); self.faces.setRange(1, 6)
+        self.face_angle = self.spin(0.0, 359.8, 0.2, " °")
+        pform.addRow("幅", self.width_mm)
+        pform.addRow("横のピッチ", self.xp)
+        pform.addRow("面の数", self.faces)
+        pform.addRow("最初の面の角度", self.face_angle)
+        lay.addWidget(self.plane_box)
 
         lay.addWidget(self.heading("ピッチ"))
         self.preset = QComboBox()
@@ -210,6 +241,18 @@ class ScanDialog(QDialog):
             w.installEventFilter(self)
             w.setProperty("hint", t)
 
+        tips.update({
+            self.r_rotary: "台を回しながら 1 周ずつ測る（球や円筒に近いもの向き）",
+            self.r_plane: "台を止めて、正面から 1 面ずつ測る（Dr.PICZA3 の平面スキャン。形の制限が少ない）",
+            self.width_mm: "平面スキャンで測る横の幅（台の中心から左右に半分ずつ。最大 230 mm）",
+            self.xp: "平面スキャンの横のピッチ（スキャナーは 0.16 mm ごとに測り、このピッチに間引く）",
+            self.faces: "何面から測るか。面と面のあいだは台を 360°÷面の数 ずつ回す",
+            self.face_angle: "最初の面を測るときの台の角度",
+        })
+        for w in (self.r_rotary, self.r_plane, self.width_mm, self.xp, self.faces, self.face_angle):
+            w.installEventFilter(self)
+            w.setProperty("hint", tips[w])
+
         self.b_start.clicked.connect(main.do_scan)
         self.b_stop.clicked.connect(main.do_stop)
         self.b_close.clicked.connect(self.close)
@@ -220,10 +263,16 @@ class ScanDialog(QDialog):
         self.ang.setValue(float(self.st.value("angle", 1.0)))
         self.zp.setValue(float(self.st.value("zpitch", 1.0)))
         self.height_mm.setValue(float(self.st.value("height", 126.4)))
+        self.width_mm.setValue(float(self.st.value("plane/width", 100.0)))
+        self.xp.setValue(float(self.st.value("plane/xpitch", 1.0)))
+        self.faces.setValue(int(self.st.value("plane/faces", 4)))
+        self.face_angle.setValue(float(self.st.value("plane/angle", 0.0)))
+        (self.r_plane if self.st.value("mode", "rotary") == "plane" else self.r_rotary).setChecked(True)
         self.sync_preset()
         self.preset.currentIndexChanged.connect(self.on_preset)
-        for w in (self.ang, self.zp, self.height_mm):
+        for w in (self.ang, self.zp, self.height_mm, self.width_mm, self.xp, self.faces, self.face_angle):
             w.valueChanged.connect(self.on_values)
+        self.mode_group.idToggled.connect(lambda *_: self.on_values())
         self.on_values()
         self.show_range()
 
@@ -304,10 +353,30 @@ class ScanDialog(QDialog):
     def settings_units(self):
         return units(self.height_mm.value(), self.ang.value(), self.zp.value())
 
+    def is_plane(self):
+        return self.r_plane.isChecked()
+
+    def plane_settings(self):
+        """(half width W, lateral pitch P, height, z pitch, table angles) in the scanner's units."""
+        h, _, pz = self.settings_units()
+        w, p = plane_units(self.width_mm.value(), self.xp.value())
+        n = self.faces.value()
+        a0 = round(self.face_angle.value() * 5)
+        return w, p, h, pz, [(a0 + k * 1800 // n) % 1800 for k in range(n)]
+
     def on_values(self):
         self.sync_preset()
         h, pa, pz = self.settings_units()
-        if 1800 % pa:
+        plane = self.is_plane()
+        self.plane_box.setVisible(plane)
+        for w in (self.ang, self.preset):
+            w.setEnabled(not plane and not self.main.busy)
+        if plane:
+            w, p, h, pz, angles = self.plane_settings()
+            n_rows, per_row, n_packets, sec = plane_estimate(h, w, p, pz, len(angles))
+            self.lbl_est.setText(f"{len(angles)} 面 × {n_rows} 行 × {per_row} 点 = {len(angles) * n_rows * per_row:,} 点\n"
+                                 f"1 面 {n_packets:,} パケット、{fmt_time(sec)}")
+        elif 1800 % pa:
             self.lbl_est.setText(f"角度 {pa * 0.2:.1f}° では 1 周が割り切れません。\n360 を割り切れる角度にしてください。")
         else:
             n_rings, n_packets, sec = estimate(h, pa, pz)
@@ -316,6 +385,11 @@ class ScanDialog(QDialog):
         self.st.setValue("angle", self.ang.value())
         self.st.setValue("zpitch", self.zp.value())
         self.st.setValue("height", self.height_mm.value())
+        self.st.setValue("plane/width", self.width_mm.value())
+        self.st.setValue("plane/xpitch", self.xp.value())
+        self.st.setValue("plane/faces", self.faces.value())
+        self.st.setValue("plane/angle", self.face_angle.value())
+        self.st.setValue("mode", "plane" if plane else "rotary")
         self.main.set_busy(self.main.busy)
 
     def set_busy(self, busy, can_scan):
@@ -323,8 +397,11 @@ class ScanDialog(QDialog):
         self.b_stop.setEnabled(busy)
         self.b_preview.setEnabled(not self.main.busy)
         self.top_line.setMovable(not self.main.busy)
-        for w in (self.ang, self.zp, self.height_mm, self.preset):
+        for w in (self.zp, self.height_mm, self.r_rotary, self.r_plane, self.width_mm, self.xp,
+                  self.faces, self.face_angle):
             w.setEnabled(not busy)
+        for w in (self.ang, self.preset):
+            w.setEnabled(not busy and not self.is_plane())
         self.hint.setText(self.idle_hint())
 
 
@@ -914,6 +991,11 @@ def load_port() -> str:
     return str(v) if v else os.environ.get("LPX_PORT", DEFAULT_PORT)
 
 
+def load_negative() -> bool:
+    """環境設定 → 軸の向こう側の点（負の半径）を使うか. Off unless turned on."""
+    return QSettings("seiton-ui", "picza-sensei").value("scan/negative_radius", "false") == "true"
+
+
 def list_ports() -> list[tuple[str, str]]:
     """(device, description) of the serial ports Windows knows about, in COM-number order."""
     try:
@@ -946,6 +1028,13 @@ class PortDialog(QDialog):
         lay.addLayout(form)
         self.note = QLabel(); self.note.setWordWrap(True)
         lay.addWidget(self.note)
+        self.negative = QCheckBox("軸の向こう側の点も使う（負の半径）")
+        self.negative.setChecked(load_negative())
+        self.negative.setToolTip(
+            "スキャナーは、回転軸をはさんでレーザーの反対側にある面も 30 mm まで測って、負の半径で送ってきます"
+            "（点の 2 割ほど）。オフなら今までどおり捨てます。\n"
+            "オンにすると、これから取るスキャンと、開く PLY に入ります。Dr.PICZA3 の結果とはまだ比べていません。")
+        lay.addWidget(self.negative)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.button(QDialogButtonBox.Cancel).setText("キャンセル")
         bb.accepted.connect(self.accept); bb.rejected.connect(self.reject)
@@ -973,9 +1062,11 @@ class PortDialog(QDialog):
         return self.combo.currentText().split()[0].strip().upper() if self.combo.currentText().strip() else ""
 
     def apply(self) -> str:
+        st = QSettings("seiton-ui", "picza-sensei")
+        st.setValue("scan/negative_radius", "true" if self.negative.isChecked() else "false")
         p = self.port()
         if p:
-            QSettings("seiton-ui", "picza-sensei").setValue("scanner/port", p)
+            st.setValue("scanner/port", p)
         return p
 
 

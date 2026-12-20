@@ -34,7 +34,8 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 from lpxlog import CaptureLog  # noqa: E402
-from picza_sensei import LPX, LPXError, rings_to_points, rotary_scan, write_ply  # noqa: E402
+from picza_sensei import (LPX, LATERAL_MM, LPXError, plane_points, plane_scan, plane_units,  # noqa: E402
+                          rings_to_points, rotary_scan, write_ply)
 import picza_filters as pf  # noqa: E402
 import picza_mesh as pm  # noqa: E402
 
@@ -50,6 +51,18 @@ def _gui_port() -> str | None:
         return None
     except ImportError:          # not Windows
         return None
+
+
+def _negative() -> bool:
+    """環境設定 → 軸の向こう側の点 (QSettings scan/negative_radius), read each time: off unless the GUI turned it on."""
+    if os.environ.get("PICZA_NEGATIVE_RADIUS"):
+        return os.environ["PICZA_NEGATIVE_RADIUS"].lower() in ("1", "true", "on", "yes")
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\seiton-ui\picza-sensei\scan") as k:
+            return str(winreg.QueryValueEx(k, "negative_radius")[0]).lower() == "true"
+    except (OSError, ImportError):
+        return False
 
 
 def _args(argv=None):
@@ -76,6 +89,8 @@ server = MCPServer(
         "scan moves real hardware (the table turns, the sensor moves) and takes "
         "about 10 minutes at 1 deg / 1 mm pitch, much longer at finer pitch: "
         "confirm with the user that an object is on the table before calling it. "
+        "plane_scan is Dr.PICZA3's 平面スキャン: the table stops at each face's angle; "
+        "a coarse 4-face scan of a 60 mm square takes about 2 minutes. "
         "Only one call talks to the scanner at a time. "
         "cloud_info, list_filters and filter_cloud only read and write point-cloud "
         "files (never the scanner) and never overwrite their input. For noisy scans, "
@@ -138,7 +153,7 @@ async def scan(height_mm: float = 126.4, angle_pitch_deg: float = 1.0,
         lpx, log, cap = _open(port, "scan")
         try:
             header, rings = rotary_scan(lpx, h, pa, pz, progress=lines.append)
-            pts = rings_to_points(rings, pa, pz)
+            pts = rings_to_points(rings, pa, pz, _negative())
             out = ROOT / "scans" / f"{cap.stem.split('_')[0]}_rotary.ply"
             out.parent.mkdir(exist_ok=True)
             write_ply(out, pts)
@@ -171,6 +186,73 @@ async def scan(height_mm: float = 126.4, angle_pitch_deg: float = 1.0,
         _busy.release()
 
 
+async def _run_scan(work, lines, ctx):
+    """Run work() in a thread, relaying its progress lines to the client."""
+    task = asyncio.create_task(asyncio.to_thread(work))
+    sent = 0
+    while not task.done():
+        await asyncio.sleep(2)
+        if ctx and len(lines) > sent:
+            for msg in lines[sent:]:
+                await ctx.info(msg)
+            sent = len(lines)
+    return task.result()
+
+
+@server.tool()
+async def plane_scan_faces(width_mm: float = 100.0, height_mm: float = 60.0, x_pitch_mm: float = 1.0,
+                           z_pitch_mm: float = 1.0, faces: int = 4, first_angle_deg: float = 0.0,
+                           port: str = DEFAULT_PORT, ctx: Context | None = None) -> dict:
+    """Plane scan (Dr.PICZA3's 平面スキャン): for each face the table turns to its angle
+    and stops, and the sensor climbs from the table to height_mm.
+
+    width_mm (max 230) is centred on the table's axis; faces are spread evenly round
+    the table starting at first_angle_deg. x_pitch_mm is rounded down to 1/160 in
+    (0.159 mm), z_pitch_mm to 0.2 mm. Moves real hardware. Returns the PLY path
+    (all faces in the table's frame) and the settings actually used.
+    """
+    w, px = plane_units(width_mm, x_pitch_mm)
+    h = round(height_mm / 0.2); pz = round(z_pitch_mm / 0.2)
+    if not (1 <= w <= plane_units(230.0, 1)[0]):
+        return {"error": "width_mm must be 1..230"}
+    if not (1 <= h <= round(HEIGHT_MAX_MM / 0.2)) or pz < 1:
+        return {"error": f"height_mm must be 0.2..{HEIGHT_MAX_MM}, z_pitch_mm at least 0.2"}
+    if not 1 <= faces <= 6:
+        return {"error": "faces must be 1..6"}
+    a0 = round(first_angle_deg / 0.2)
+    angles = [(a0 + k * 1800 // faces) % 1800 for k in range(faces)]
+    if not _busy.acquire(blocking=False):
+        return {"error": "the scanner is busy with another call"}
+    lines: list[str] = []
+
+    def work():
+        lpx, log, cap = _open(port, "plane")
+        try:
+            got = plane_scan(lpx, w, h, px, pz, angles, progress=lines.append)
+        finally:
+            lpx.close(); log.close()
+        pts = []
+        for a, _, rows in got:
+            pts += plane_points(a, rows, px, pz)
+        out = ROOT / "scans" / f"{cap.stem.split('_')[0]}_plane.ply"
+        out.parent.mkdir(exist_ok=True)
+        write_ply(out, pts)
+        return {"ply": str(out), "points": len(pts), "faces": len(got),
+                "settings": {"width_mm": round(2 * w * LATERAL_MM, 2), "height_mm": h * 0.2,
+                             "x_pitch_mm": round(px * LATERAL_MM, 3), "z_pitch_mm": pz * 0.2,
+                             "table_angles_deg": [a * 0.2 for a in angles]},
+                "log": str(cap)}
+
+    try:
+        result = await _run_scan(work, lines, ctx)
+        result["messages"] = lines[-3:]
+        return result
+    except (LPXError, OSError) as e:
+        return {"error": str(e), "messages": lines[-5:]}
+    finally:
+        _busy.release()
+
+
 def _cloud_path(path: str) -> pathlib.Path:
     p = pathlib.Path(path)
     for cand in (p, ROOT / p, ROOT / "scans" / p):
@@ -189,7 +271,7 @@ def cloud_info(path: str) -> dict:
     """
     try:
         p = _cloud_path(path)
-        return {"path": str(p), **pf.info(pf.load(p))}
+        return {"path": str(p), **pf.info(pf.load(p, _negative()))}
     except (OSError, ValueError) as e:
         return {"error": str(e)}
 
@@ -221,7 +303,7 @@ def filter_cloud(path: str, steps: list[dict], output_name: str | None = None) -
     """
     try:
         p = _cloud_path(path)
-        cloud = pf.load(p)
+        cloud = pf.load(p, _negative())
         out, report = pf.apply(cloud, steps)
         if output_name:
             name = pathlib.Path(output_name).with_suffix(".ply").name
@@ -250,7 +332,7 @@ def make_mesh(path: str, gap: float = 0.5, detail: float = 0.7, solid: bool = Fa
     """
     try:
         p = _cloud_path(path)
-        m, rep = pm.make_mesh(pf.load(p), gap, detail, solid)
+        m, rep = pm.make_mesh(pf.load(p, _negative()), gap, detail, solid)
         name = pathlib.Path(output_name).with_suffix(".stl").name if output_name else \
             f"{p.stem}_mesh{'_solid' if solid else ''}.stl"
         dest = ROOT / "scans" / name

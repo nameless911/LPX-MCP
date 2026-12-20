@@ -16,11 +16,17 @@ grid, so "neighbours" are the cells around a point on the surface.
 Region keys (all optional, mm and degrees): z_min, z_max, angle_from,
 angle_to (may wrap past 360), r_min, r_max. A filter changes only cells inside
 its region; it may read the cells around them.
+
+A cell may hold a negative radius: a point on the far side of the axis from
+the laser (picza_sensei.radius; only when 軸の向こう側の点 is on). Those cells
+form a second surface in the same grid, so every filter runs on each side on
+its own (_by_side) and never mixes a point with one across the axis.
 """
 from __future__ import annotations
 
 import pathlib
 import sys
+import functools
 from dataclasses import dataclass
 
 import numpy as np
@@ -52,7 +58,7 @@ class Cloud:
 
     def cell_mm(self) -> tuple[float, float]:
         """Size of a cell on the surface: (height, along the circumference) in mm."""
-        r = float(np.nanmedian(self.G)) if self.points else 1.0
+        r = float(np.nanmedian(np.abs(self.G))) if self.points else 1.0
         return self.dz, r * np.radians(self.step)
 
 
@@ -125,8 +131,14 @@ def read_points(path) -> np.ndarray:
     return read_pij(path) if str(path).lower().endswith(".pij") else read_ply(path)
 
 
-def to_grid(P, name: str = "") -> Cloud:
-    """Points of a rotary scan -> radius grid (height step x angle step, NaN = no return)."""
+def to_grid(P, name: str = "", negative: bool = False) -> Cloud:
+    """Points of a rotary scan -> radius grid (height step x angle step, NaN = no return).
+
+    negative: the file may hold points from across the axis (negative radii). A
+    point's own angle then lands it in the cell of the laser angle half a turn
+    away, which already has a point; it goes back to its own cell as a negative
+    radius. Without negative, the later point wins the cell, as always.
+    """
     P = np.asarray(P, float).reshape(-1, 3)
     zs = np.unique(np.round(P[:, 2], 3))
     dz = float(np.median(np.diff(zs))) if len(zs) > 1 else 1.0
@@ -139,12 +151,36 @@ def to_grid(P, name: str = "") -> Cloud:
     nb = int(round(360 / step))
     ai = np.round(ang / step).astype(int) % nb
     G = np.full((zi.max() + 1, nb), np.nan)
-    G[zi, ai] = np.hypot(P[:, 0], P[:, 1])
+    r = np.hypot(P[:, 0], P[:, 1])
+    if not negative:
+        G[zi, ai] = r
+        return Cloud(G, dz, step, name)
+    # first come first served; a point whose cell is taken moves across the axis (negative radius)
+    _, first = np.unique(zi * nb + ai, return_index=True)
+    taken = np.zeros(len(P), bool); taken[first] = True
+    G[zi[taken], ai[taken]] = r[taken]
+    zo, ao, ro = zi[~taken], (ai[~taken] + nb // 2) % nb, -r[~taken]
+    free = np.isnan(G[zo, ao])
+    G[zo[free], ao[free]] = ro[free]
     return Cloud(G, dz, step, name)
 
 
-def load(path) -> Cloud:
-    return to_grid(read_points(path), pathlib.Path(path).stem)
+def from_rings(rings, pitch_a: int, pitch_z: int, negative: bool = False, name: str = "") -> Cloud:
+    """The grid straight from the scanner's rings: each value stays in the cell of the
+    laser angle it was measured at, so a negative radius never meets another point."""
+    from picza_sensei import radius
+    na = 1800 // pitch_a
+    G = np.full((len(rings), na), np.nan)
+    for i, (start, vals) in enumerate(rings):
+        for k, v in enumerate(vals):
+            r = radius(v, negative)
+            if r is not None:
+                G[i, (round(start / pitch_a) + k) % na] = r
+    return Cloud(G, pitch_z * 0.2, pitch_a * 0.2, name)
+
+
+def load(path, negative: bool = False) -> Cloud:
+    return to_grid(read_points(path), pathlib.Path(path).stem, negative)
 
 
 def save(cloud: Cloud, path) -> pathlib.Path:
@@ -172,14 +208,40 @@ def region_mask(cloud: Cloud, region: dict | None) -> np.ndarray:
         a0 = region.get("angle_from", 0.0) % 360
         a1 = region.get("angle_to", 360.0) % 360 or 360.0
         m &= ((a >= a0) & (a <= a1)) if a0 <= a1 else ((a >= a0) | (a <= a1))
-    if "r_min" in region:
-        m &= ~(cloud.G < region["r_min"])
+    if "r_min" in region:                        # distance from the axis, either side
+        m &= ~(np.abs(cloud.G) < region["r_min"])
     if "r_max" in region:
-        m &= ~(cloud.G > region["r_max"])
+        m &= ~(np.abs(cloud.G) > region["r_max"])
     return m
 
 
 # ---------------------------------------------------------------- helpers
+def _by_side(fn):
+    """Run fn(cloud, ...) -> per-cell array on each side of the axis on its own.
+
+    The far side is handed over as positive radii and given back negative, so the
+    filters never see a sign. A cell that was empty takes the near side's result
+    if it has one (fill_holes). With no negative radii fn runs as it always did.
+    """
+    @functools.wraps(fn)
+    def run(c, *a, **k):
+        G = c.G
+        far = G < 0
+        if not far.any():
+            return fn(c, *a, **k)
+        near_c = Cloud(np.where(far, np.nan, G), c.dz, c.step, c.name)
+        far_c = Cloud(np.where(far, -G, np.nan), c.dz, c.step, c.name)
+        out_near, out_far = fn(near_c, *a, **k), fn(far_c, *a, **k)
+        if fn.__name__.startswith("f_"):          # a new grid: the far side goes back negative
+            out_far = -out_far
+            empty = np.isnan(G)
+            pick_far = far | (empty & np.isnan(out_near))
+        else:                                      # a measure per cell: keep each cell's own side
+            pick_far = far
+        return np.where(pick_far, out_far, out_near)
+    return run
+
+
 def _cells(cloud: Cloud, mm: float) -> tuple[float, float]:
     cz, ca = cloud.cell_mm()
     return mm / cz, mm / ca
@@ -209,6 +271,13 @@ def _odd(n: float) -> int:
 
 def roughness(cloud: Cloud, mask: np.ndarray | None = None) -> float:
     """Std of the radius about a 9-cell running mean along each ring (mm): a noise gauge."""
+    far = cloud.G < 0
+    if far.any():                                 # each side about its own mean
+        res = np.where(far, _residual(np.where(far, -cloud.G, np.nan)), _residual(np.where(far, np.nan, cloud.G)))
+        if mask is not None:
+            res = np.where(mask, res, np.nan)
+        v = float(np.nanstd(res)) if np.isfinite(res).any() else float("nan")
+        return v if np.isfinite(v) else None
     G = cloud.G
     k = 4
     P = np.concatenate([G[:, -k:], G, G[:, :k]], 1)
@@ -224,7 +293,18 @@ def roughness(cloud: Cloud, mask: np.ndarray | None = None) -> float:
     return v if np.isfinite(v) else None
 
 
+def _residual(G):
+    k = 4
+    P = np.concatenate([G[:, -k:], G, G[:, :k]], 1)
+    from numpy.lib.stride_tricks import sliding_window_view as sw
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return G - np.nanmean(sw(P, 2 * k + 1, axis=1), axis=2)
+
+
 # ---------------------------------------------------------------- filters
+@_by_side
 def spike_deviation(c: Cloud, size_mm: float = 1.0) -> np.ndarray:
     """How sharp each point is: |radius - median of its size_mm neighbourhood| (mm)."""
     kz, ka = _cells(c, size_mm)
@@ -240,6 +320,7 @@ def _in_span(dev, threshold_mm, max_mm):
     return sel
 
 
+@_by_side
 def f_remove_spikes(c: Cloud, m, threshold_mm: float = 0.5, size_mm: float = 1.0,
                     max_mm: float | None = None):
     bad = m & _in_span(spike_deviation(c, size_mm), threshold_mm, max_mm)
@@ -247,6 +328,7 @@ def f_remove_spikes(c: Cloud, m, threshold_mm: float = 0.5, size_mm: float = 1.0
     return G
 
 
+@_by_side
 def incidence(c: Cloud, normal_mm: float = 1.0) -> np.ndarray:
     """Signed horizontal angle (deg) between the laser ray and the surface normal.
 
@@ -276,6 +358,7 @@ def _ring_reference(c: Cloud, size_mm: float) -> np.ndarray:
     return savgol_filter(A, w, 2, axis=1)[:, pad:-pad]
 
 
+@_by_side
 def specular_deviation(c: Cloud, band_min_deg: float = 0.0, band_max_deg: float = 10.0,
                        size_mm: float = 4.0, normal_mm: float = 3.0) -> np.ndarray:
     """|radius - curve-following reference| (mm) where the surface faces the
@@ -286,6 +369,7 @@ def specular_deviation(c: Cloud, band_min_deg: float = 0.0, band_max_deg: float 
     return dev
 
 
+@_by_side
 def f_remove_specular(c: Cloud, m, band_min_deg: float = 0.0, band_max_deg: float = 10.0,
                       threshold_mm: float = 0.3, size_mm: float = 4.0, normal_mm: float = 3.0,
                       max_mm: float | None = None):
@@ -321,18 +405,21 @@ DEVIATION = {
 }
 
 
+@_by_side
 def f_median(c: Cloud, m, size_mm: float = 0.6):
     kz, ka = _cells(c, size_mm)
     med = _nan_median(c.G, _odd(kz), _odd(ka))
     return np.where(m & ~np.isnan(c.G), med, c.G)
 
 
+@_by_side
 def f_gaussian(c: Cloud, m, sigma_mm: float = 0.5):
     sz, sa = _cells(c, sigma_mm)
     sm, _ = _nan_gauss(c.G, sz, sa)
     return np.where(m & ~np.isnan(c.G), sm, c.G)
 
 
+@_by_side
 def f_bilateral(c: Cloud, m, sigma_mm: float = 0.6, range_mm: float | None = None):
     """Edge-preserving: neighbours count less the more their radius differs.
 
@@ -365,6 +452,7 @@ def f_bilateral(c: Cloud, m, sigma_mm: float = 0.6, range_mm: float | None = Non
     return np.where(m & ok, out, G)
 
 
+@_by_side
 def f_fill_holes(c: Cloud, m, max_gap_mm: float = 1.0):
     sz, sa = _cells(c, max_gap_mm / 2)
     sm, den = _nan_gauss(c.G, max(sz, 0.5), max(sa, 0.5))
@@ -429,6 +517,7 @@ def info(cloud: Cloud) -> dict:
         "cell_mm": {"height": round(cz, 3), "circumference": round(ca, 3)},
         "z_range_mm": [round(float(rows.min() * cloud.dz), 2), round(float(rows.max() * cloud.dz), 2)] if len(rows) else None,
         "r_range_mm": [round(float(np.nanmin(cloud.G)), 2), round(float(np.nanmax(cloud.G)), 2)] if ok.any() else None,
-        "r_median_mm": round(float(np.nanmedian(cloud.G)), 2) if ok.any() else None,
+        "r_median_mm": round(float(np.nanmedian(np.abs(cloud.G))), 2) if ok.any() else None,
+        "points_across_axis": int(np.sum(cloud.G < 0)),
         "roughness_mm": None if (rg := roughness(cloud)) is None else round(rg, 4),
     }

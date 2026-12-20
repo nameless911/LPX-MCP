@@ -221,6 +221,125 @@ def rotary_scan(lpx: LPX, height: int, pitch_a: int, pitch_z: int,
     return header, rings
 
 
+# Plane scan (平面スキャン), as Dr.PICZA3 4.80 does it (Frida capture
+# captures/20261221-081002_tap_plane.jsonl, docs/protocol_notes.md):
+#   PC1 ; then per face: AC1; IW2,-W,0,-1200,W,Z,5120; PT P,Q; SD1; RO1,A,0;
+#   wait ESC S 0 (table turning) ; BS; ESC G ...; AC1; wait ESC S 0
+# W, P in 1/160 in (0.15875 mm), Z, Q in 0.2 mm, A in 0.2 deg.
+# Each row (bottom first) is its start word (-W) and then 2W+1 depth words, one
+# every 1/160 in whatever P is: the host thins them out.
+LATERAL_MM = 25.4 / 160
+
+
+def plane_units(width_mm: float, pitch_mm: float) -> tuple[int, int]:
+    """(W, P) for a scan width and lateral pitch in mm, rounded down like Dr.PICZA3."""
+    return int(width_mm / 2 / LATERAL_MM), max(1, int(pitch_mm / LATERAL_MM))
+
+
+def wait_ready(lpx: LPX, timeout: float = 60.0) -> None:
+    """Poll ESC S until 0 (the table is turning, or a face is finishing, while it is 1)."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        st = lpx.status()
+        if st == 0:
+            return
+        if st != 1:
+            raise LPXError(f"status {st} while waiting")
+        time.sleep(0.05)
+    raise LPXError("scanner stayed busy")
+
+
+def plane_scan(lpx: LPX, half_width: int, height: int, pitch_x: int, pitch_z: int,
+               angles=(0,), progress=print, should_stop=lambda: False, on_row=None):
+    """Plane scan of one or more faces. Returns [(angle, header, rows)], rows = [(start, values)].
+
+    angles are table angles in 0.2 deg (450 = 90 deg). on_row(face, index, start, values)
+    is called as each row arrives.
+    """
+    progress(lpx.recover())
+    ident = lpx.query(b"F;")
+    if "LPX-250" not in ident:
+        raise LPXError(f"unexpected device: {ident!r}")
+    if lpx.status() != 0:
+        raise LPXError("scanner not ready (ESC S != 0)")
+    per_row = 2 * half_width + 1
+    layout = (0, per_row + 1, per_row)
+    n_rows = -(-height // pitch_z) + 1
+    n_packets = -(-(HEADER_WORDS + n_rows * (per_row + 1)) // 63)
+    faces = []
+    lpx.set_baud(115200, 128, 1)
+    try:
+        for f, angle in enumerate(angles):
+            if should_stop():
+                break
+            lpx.command(b"AC1;")
+            lpx.command(f"IW2,{-half_width},0,-1200,{half_width},{height},5120;".encode())
+            lpx.command(f"PT{pitch_x},{pitch_z};".encode())
+            lpx.command(b"SD1;")
+            lpx._send(f"RO1,{angle},0;".encode())
+            progress(f"face {f + 1}/{len(angles)}: turning the table to {angle * 0.2:g} deg")
+            wait_ready(lpx)
+            lpx._send(b"BS;")
+            progress(f"face {f + 1}/{len(angles)}: {n_rows} rows x {per_row} points, {n_packets} packets")
+            words: list[int] = []
+            t0 = time.time(); delivered = 0
+            for i in range(n_packets):
+                if should_stop():
+                    progress(f"stopped after {i} packets")
+                    break
+                words += lpx.packet()
+                while (delivered < n_rows
+                       and len(words) >= HEADER_WORDS + (delivered + 1) * (per_row + 1)):
+                    if on_row is not None:
+                        on_row(f, delivered, *split_ring(words[HEADER_WORDS:], delivered, layout))
+                    delivered += 1
+                if (i + 1) % 25 == 0 or i + 1 == n_packets:
+                    el = time.time() - t0
+                    progress(f"face {f + 1}: packet {i + 1}/{n_packets}  {el:.0f}s  "
+                             f"(~{el / (i + 1) * (n_packets - i - 1):.0f}s left)")
+            # Dr.PICZA3 asks once more after the last packet (ESC G that gets no
+            # answer; it gives up after 1 s), then sends AC1 and the scanner is 0
+            # within 1-3 s. Without that extra ESC G it stays busy (1) for good
+            # (2026-12-21: 60 s, then 32). No ESC C as in the rotary scan.
+            if not should_stop():
+                lpx._send(ESC + b"G")
+                extra = lpx._read_n(PACKET, 1.0)
+                if extra:
+                    progress(f"face {f + 1}: {len(extra)} bytes after the last packet")
+            lpx._send(b"AC1;")
+            wait_ready(lpx)
+            data = words[HEADER_WORDS:]
+            rows = [split_ring(data, r, layout) for r in range(n_rows)
+                    if len(data) >= (r + 1) * (per_row + 1)]
+            faces.append((angle, words[:HEADER_WORDS], rows))
+    finally:
+        lpx.recover()   # PC0,50,9600 like Dr.PICZA3 after the last face
+    return faces
+
+
+def plane_points(angle: int, rows, pitch_x: int, pitch_z: int, negative: bool = True):
+    """(x, y, z) mm points of one face, every pitch_x-th column.
+
+    A depth word is measured along the laser like a rotary radius (1/1016 in from
+    the axis; above NO_DATA = behind the axis plane, which on a plane face is just
+    farther along the same line, so negative is on by default). The column runs
+    across the laser: lateral = (start + k) / 160 in. The face is turned by the
+    table angle the same way a rotary ring is.
+    """
+    th = math.radians(angle * 0.2)
+    c, s = math.cos(th), math.sin(th)
+    pts = []
+    for i, (start, vals) in enumerate(rows):
+        z = i * pitch_z * 25.4 / 127
+        for k in range(0, len(vals), pitch_x):
+            d = radius(vals[k], negative)
+            if d is None:
+                continue
+            u = ((start - 65536 if start > NO_DATA else start) + k) * LATERAL_MM
+            pts.append((d * c - u * s, d * s + u * c, z))
+    return pts
+
+
 def ring_layout(sd: int, per_ring: int) -> tuple[int, int, int]:
     """How the rings sit in the data: (words before the first ring, words per ring, values in a ring).
 
@@ -278,23 +397,40 @@ def preview_scan(lpx: LPX, progress=print, should_stop=lambda: False, on_ring=No
     return rings, state["top"]
 
 
-def ring_points(i: int, start: int, vals, pitch_a: int, pitch_z: int):
-    """The (x, y, z) mm points of ring i (0 = bottom)."""
+def radius(v: int, negative: bool = False) -> float | None:
+    """A radius word -> mm from the axis, or None for no point.
+
+    Words above NO_DATA are negative radii (two's complement, 0..-30 mm: the
+    -1200 of IW2 is the window's near end). They are points on the far side of
+    the axis from the laser, the object's other face (2026-12-21 scans: about a
+    quarter of all words, and they line up with the surface only when put
+    across the axis). Not yet compared with Dr.PICZA3, so they are used only
+    when negative is True (GUI: 環境設定 → 軸の向こう側の点).
+    """
+    if v == 0 or v == NO_DATA:
+        return None
+    if v > NO_DATA:
+        return (v - 65536) * 25.4 / 1016 if negative else None
+    return v * 25.4 / 1016
+
+
+def ring_points(i: int, start: int, vals, pitch_a: int, pitch_z: int, negative: bool = False):
+    """The (x, y, z) mm points of ring i (0 = bottom). A negative radius lands across the axis."""
     pts = []
     z = i * pitch_z * 25.4 / 127
     for k, v in enumerate(vals):
-        if v == 0 or v >= NO_DATA:
+        r = radius(v, negative)
+        if r is None:
             continue
         th = math.radians((start + k * pitch_a) * 0.2)
-        r = v * 25.4 / 1016
         pts.append((r * math.cos(th), r * math.sin(th), z))
     return pts
 
 
-def rings_to_points(rings, pitch_a: int, pitch_z: int):
+def rings_to_points(rings, pitch_a: int, pitch_z: int, negative: bool = False):
     pts = []
     for i, (start, vals) in enumerate(rings):
-        pts += ring_points(i, start, vals, pitch_a, pitch_z)
+        pts += ring_points(i, start, vals, pitch_a, pitch_z, negative)
     return pts
 
 
