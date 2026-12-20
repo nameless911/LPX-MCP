@@ -153,9 +153,13 @@ class LPX:
 
 
 def rotary_scan(lpx: LPX, height: int, pitch_a: int, pitch_z: int,
-                progress=print, should_stop=lambda: False,
+                progress=print, should_stop=lambda: False, on_ring=None,
                 ) -> tuple[list[int], list[tuple[int, list[int]]]]:
-    """Run a rotary scan with Dr.PICZA3's sequence. Returns (header, rings)."""
+    """Run a rotary scan with Dr.PICZA3's sequence. Returns (header, rings).
+
+    on_ring(index, start, values) is called from this thread as soon as each
+    ring has fully arrived, bottom ring first (for showing the scan as it grows).
+    """
     progress(lpx.recover())
     ident = lpx.query(b"F;")
     if "LPX-250" not in ident:
@@ -179,11 +183,18 @@ def rotary_scan(lpx: LPX, height: int, pitch_a: int, pitch_z: int,
         progress(f"scan started: {n_rings} rings x {per_ring} points, {n_packets} packets")
         words: list[int] = []
         t0 = time.time()
+        delivered = 0
         for i in range(n_packets):
             if should_stop():
                 progress(f"stopped by the user after {i} packets")
                 break
             words += lpx.packet()
+            if on_ring is not None:
+                while (delivered < n_rings
+                       and len(words) >= HEADER_WORDS + (delivered + 1) * ring_words):
+                    a = HEADER_WORDS + delivered * ring_words
+                    on_ring(delivered, words[a], words[a + 1:a + ring_words])
+                    delivered += 1
             if (i + 1) % 25 == 0 or i + 1 == n_packets:
                 el = time.time() - t0
                 progress(f"packet {i + 1}/{n_packets}  {el:.0f}s  "
@@ -206,16 +217,23 @@ def rotary_scan(lpx: LPX, height: int, pitch_a: int, pitch_z: int,
     return header, rings
 
 
+def ring_points(i: int, start: int, vals, pitch_a: int, pitch_z: int):
+    """The (x, y, z) mm points of ring i (0 = bottom)."""
+    pts = []
+    z = i * pitch_z * 25.4 / 127
+    for k, v in enumerate(vals):
+        if v == 0 or v >= NO_DATA:
+            continue
+        th = math.radians((start + k * pitch_a) * 0.2)
+        r = v * 25.4 / 1016
+        pts.append((r * math.cos(th), r * math.sin(th), z))
+    return pts
+
+
 def rings_to_points(rings, pitch_a: int, pitch_z: int):
     pts = []
     for i, (start, vals) in enumerate(rings):
-        z = i * pitch_z * 25.4 / 127
-        for k, v in enumerate(vals):
-            if v == 0 or v >= NO_DATA:
-                continue
-            th = math.radians((start + k * pitch_a) * 0.2)
-            r = v * 25.4 / 1016
-            pts.append((r * math.cos(th), r * math.sin(th), z))
+        pts += ring_points(i, start, vals, pitch_a, pitch_z)
     return pts
 
 

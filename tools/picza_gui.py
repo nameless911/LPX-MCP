@@ -34,7 +34,7 @@ from seiton import build_menus, create_app  # noqa: E402
 from seiton.theme import COLORS  # noqa: E402
 
 from lpxlog import CaptureLog  # noqa: E402
-from picza_sensei import LPX, rings_to_points, rotary_scan, write_ply  # noqa: E402
+from picza_sensei import LPX, ring_points, rings_to_points, rotary_scan, write_ply  # noqa: E402
 import picza_filters as pf  # noqa: E402
 import picza_icons as icons  # noqa: E402
 import picza_mesh as pm  # noqa: E402
@@ -66,6 +66,7 @@ SCREEN_HINT = ("左ドラッグで回す（ツールバーで移動・ズーム�
 class Bridge(QObject):
     message = Signal(str)
     progress = Signal(int, int)
+    ring = Signal(int, object)     # ring index, its points (N x 3 mm) as they arrive
     finished = Signal(object)      # dict or Exception
 
 
@@ -79,7 +80,10 @@ class Main(QMainWindow):
         self.bridge = Bridge()
         self.bridge.message.connect(self.log)
         self.bridge.progress.connect(self.on_progress)
+        self.bridge.ring.connect(self.on_ring)
         self.bridge.finished.connect(self.on_finished)
+        self.live = []                         # rings received so far in the running scan
+        self.live_info = None                  # (n_rings, height_mm, z_pitch_mm) of the running scan
         self.doc = Document()
         self.view_kind = "scan"                # スキャンデータ / ポリゴンメッシュ
         self.sel = {}                          # uid -> selected cells (scan) or vertices (mesh)
@@ -773,6 +777,8 @@ class Main(QMainWindow):
                 QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes) != QMessageBox.Yes:
             return
         self.stop_flag.clear()
+        self.live, self.live_info = [], (n_rings, h * 0.2, pz * 0.2)
+        self.view3d.clear_live()
         self.dialog.bar.setRange(0, n_packets); self.dialog.bar.setValue(0)
         self.log(f"スキャンを始めます：{n_rings} 周、{n_packets} パケット")
         msg = self.bridge.message
@@ -787,11 +793,14 @@ class Main(QMainWindow):
             else:
                 msg.emit(text)
 
+        def on_ring(i, start, vals):        # scanner thread -> main thread
+            self.bridge.ring.emit(i, np.asarray(ring_points(i, start, vals, pa, pz), np.float32).reshape(-1, 3))
+
         def work():
             stamp, cap, log, lpx = self._open("scan")
             try:
                 header, rings = rotary_scan(lpx, h, pa, pz, progress=progress,
-                                            should_stop=self.stop_flag.is_set)
+                                            should_stop=self.stop_flag.is_set, on_ring=on_ring)
             finally:
                 lpx.close(); log.close()
             pts = rings_to_points(rings, pa, pz)
@@ -810,12 +819,30 @@ class Main(QMainWindow):
 
     def on_progress(self, i, n):
         self.dialog.bar.setRange(0, n); self.dialog.bar.setValue(i)
-        self.lbl_now.setText(f"スキャン中 {i * 100 // n}%")
+        self.lbl_now.setText(f"スキャン中 {i * 100 // n}%" + self._live_text())
+
+    def _live_text(self):
+        if not self.live or not self.live_info:
+            return ""
+        return f"　{len(self.live)}/{self.live_info[0]} 周・{sum(len(p) for p in self.live):,} 点"
+
+    def on_ring(self, i, pts):
+        """A ring has arrived: show everything received so far, the new ring in green."""
+        if not self.scanning:
+            return
+        self.live.append(pts)
+        first = len(self.live) == 1 and not self.doc.objs
+        self.view3d.set_live(np.vstack(self.live), newest=pts,
+                             frame=(self.live_info[1],) if first else None)
+        z = i * self.live_info[2]
+        self.lbl_now.setText(f"スキャン中　高さ {z:.1f} mm" + self._live_text())
 
     def on_finished(self, r):
         self.set_busy(False)
         self.scanning = False
         self.lbl_now.setText("")
+        self.view3d.clear_live()
+        self.live, self.live_info = [], None
         if isinstance(r, Exception):
             self.log(f"うまくいきませんでした：{r}")
             self.statusBar().showMessage(f"うまくいきませんでした：{r}", 15000)

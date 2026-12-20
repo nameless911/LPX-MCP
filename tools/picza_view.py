@@ -106,6 +106,7 @@ class View3D(gl.GLViewWidget):
         self.shape = None                       # selection being drawn: (kind, points)
         self.measure = []                       # up to two picked 3D points
         self.preview = None
+        self._live = None                       # points of a scan in progress (set_live)
         self.pulse_timer = QTimer(self)
         self.pulse_timer.setInterval(40)
         self.pulse_timer.timeout.connect(self._pulse)
@@ -166,6 +167,35 @@ class View3D(gl.GLViewWidget):
     def _add(self, it):
         self.addItem(it)
         self.items.append(it)
+
+    # ------------------------------------------------------------ scan in progress
+    def set_live(self, P, newest=None, frame=None):
+        """Points received so far in a running scan (P), the ring that just arrived
+        in the accent colour (newest), outside the scene so set_scene leaves them.
+        frame=(height_mm,) centres the view on the scan range the first time."""
+        if self._live is None:
+            g = tuple(v / 255 for v in self.MARK_COLORS["add"]) + (1.0,)   # the green of SCAN
+            self._live = (gl.GLScatterPlotItem(pos=np.zeros((0, 3), np.float32), color=_rgba(self.colors["wire"]),
+                                               size=2, pxMode=True, glOptions="translucent"),
+                          gl.GLScatterPlotItem(pos=np.zeros((0, 3), np.float32), color=g,
+                                               size=4, pxMode=True, glOptions=NO_DEPTH))
+            for it in self._live:
+                self.addItem(it)
+            if frame:
+                self.center = QVector3D(0, 0, frame[0] / 2)
+                self.extent = max(frame[0], 150.0)
+                self.reset_view()
+        old, new = self._live
+        old.setData(pos=np.asarray(P, np.float32).reshape(-1, 3))
+        new.setData(pos=np.asarray(newest if newest is not None else [], np.float32).reshape(-1, 3))
+        self.update()
+
+    def clear_live(self):
+        if self._live:
+            for it in self._live:
+                self.removeItem(it)
+        self._live = None
+        self.update()
 
     # ------------------------------------------------------------ "ここやで～" marks
     def set_preview(self, groups, notice):
