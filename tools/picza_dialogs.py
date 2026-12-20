@@ -7,6 +7,7 @@
   MeshDialog       ポリゴン化オプション (隙間, 細部の再現力, ソリッド化)
   AbnormalDialog   不正面を除去 (angle to the scan direction, edge length)
   OptionsDialog    オプション (colours, back faces)
+  PortDialog       環境設定 (the scanner's serial port)
   CoordWindow      座標値と距離
   ScanListDock     スキャンリスト
   ask_format       ファイル形式 (binary / text) and the point separator
@@ -833,6 +834,81 @@ class OptionsDialog(QDialog):
         for k, v in self.colors.items():
             st.setValue(f"view/{k}", v)
         st.setValue("view/backfaces", "true" if self.view.backfaces else "false")
+
+
+DEFAULT_PORT = "COM9"
+
+
+def load_port() -> str:
+    """The scanner's serial port: the one chosen in 環境設定, else LPX_PORT, else COM9."""
+    import os
+    v = QSettings("seiton-ui", "picza-sensei").value("scanner/port")
+    return str(v) if v else os.environ.get("LPX_PORT", DEFAULT_PORT)
+
+
+def list_ports() -> list[tuple[str, str]]:
+    """(device, description) of the serial ports Windows knows about, in COM-number order."""
+    try:
+        from serial.tools import list_ports as lp
+    except ImportError:
+        return []
+
+    def key(p):
+        d = p.device.upper()
+        return (0, int(d[3:])) if d.startswith("COM") and d[3:].isdigit() else (1, d)
+    return [(p.device, p.description or "") for p in sorted(lp.comports(), key=key)]
+
+
+class PortDialog(QDialog):
+    """環境設定: the serial port the LPX-250 is on (Dr.PICZA3's 通信ポート)."""
+
+    def __init__(self, parent, current):
+        super().__init__(parent)
+        self.setWindowTitle("環境設定")
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        row = QHBoxLayout()
+        self.combo = QComboBox(); self.combo.setEditable(True); self.combo.setMinimumWidth(320)
+        self.combo.setToolTip("一覧にないポートも、COM12 のように打ち込めます")
+        row.addWidget(self.combo, 1)
+        again = QPushButton("探し直す"); again.setToolTip("つないだばかりの USB シリアルを一覧に出す")
+        again.clicked.connect(lambda: self.fill(self.port()))
+        row.addWidget(again)
+        form.addRow("通信ポート", row)
+        lay.addLayout(form)
+        self.note = QLabel(); self.note.setWordWrap(True)
+        lay.addWidget(self.note)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Cancel).setText("キャンセル")
+        bb.accepted.connect(self.accept); bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.fill(current)
+
+    def fill(self, keep):
+        ports = list_ports()
+        self.combo.clear()
+        for dev, desc in ports:
+            self.combo.addItem(f"{dev}  —  {desc}" if desc and desc != dev else dev, dev)
+        i = self.combo.findData(keep)
+        if i >= 0:
+            self.combo.setCurrentIndex(i)
+        else:
+            self.combo.setEditText(keep)
+        found = ", ".join(d for d, _ in ports) or "なし"
+        self.note.setText(f"このパソコンで見つかったポート：{found}\n"
+                          "通信速度などは PICZA先生が自動で合わせます（9600 / 115200 bps）。")
+
+    def port(self) -> str:
+        i = self.combo.currentIndex()
+        if i >= 0 and self.combo.currentText() == self.combo.itemText(i):
+            return self.combo.itemData(i)
+        return self.combo.currentText().split()[0].strip().upper() if self.combo.currentText().strip() else ""
+
+    def apply(self) -> str:
+        p = self.port()
+        if p:
+            QSettings("seiton-ui", "picza-sensei").setValue("scanner/port", p)
+        return p
 
 
 def load_view_options(view):

@@ -57,7 +57,33 @@ Dr.PICZA3 も DLL も使わずに、LPX-250 と直接話す MCP サーバー。�
 
 コードの分け方：`picza_gui.py`（画面）、`picza_view.py`（立体表示と選択）、`picza_dialogs.py`（窓）、`picza_doc.py`（スキャンリストと元に戻す）、`picza_mesh.py`（ポリゴン化・不正面・書き出し）、`picza_filters.py`（フィルター）、`picza_icons.py`（アイコン）。Dr.PICZA3 にあって、まだないもの：再スキャン（範囲指定の命令 IW2 の読み解きが要る）、平面スキャン、PIX 形式、.pij への保存、印刷。
 
-このフォルダで Claude Code を開くと、`.mcp.json` からサーバーが読み込まれる（最初に一度、使ってよいかを聞かれる）。ポートは `LPX_PORT`（既定は COM9）。
+通信ポートは GUI の「ファイル → 環境設定…」で選ぶ（見つかった COM の一覧から選ぶか、打ち込む）。選んだポートはステータスバーの右端に出て、次に開いたときも使われる。
+
+このフォルダで Claude Code を開くと、`.mcp.json` からサーバーが読み込まれる（最初に一度、使ってよいかを聞かれる）。MCP サーバーの通信ポートは、`--com` → 環境変数 `LPX_PORT` → GUI の環境設定で選んだもの → COM9 の順に決まる。
+
+### ネットワーク越しに使う（MCP over HTTP）
+
+スキャナーをつないだ PC で：
+```bat
+py -3.12 tools\picza_sensei_mcp.py --http
+```
+- 既定はすべてのネットワークの 8765 番で待ち受ける。変えるには `--port 9000`（または環境変数 `PICZA_HTTP_PORT`）、待ち受けるアドレスは `--host`（自分の PC だけなら `127.0.0.1`）。シリアルポートは `--com COM5` でも指定できる
+- 合言葉（トークン）が要る。`--token` か環境変数 `PICZA_TOKEN` で決める。どちらもなければ初回に作って `.picza_token` に保存する（リポジトリには入れない）。起動時に URL とトークンが表示される
+- トークンなし・違うトークンの要求は 401 で断る。`scan` は実機を動かすので、トークンは人に見せない。Windows のファイアウォールで、そのポートの受信を LAN（プライベート）だけに許可する
+
+別の PC の Claude Code からは、その PC の `.mcp.json` に：
+```json
+{
+  "mcpServers": {
+    "picza-sensei": {
+      "type": "http",
+      "url": "http://<スキャナーの PC>:8765/mcp",
+      "headers": { "Authorization": "Bearer <トークン>" }
+    }
+  }
+}
+```
+ファイル名を受け取る道具（`cloud_info`・`filter_cloud`・`make_mesh`）が読み書きするのは、スキャナーの PC の `scans/` にあるファイル。
 
 コマンドラインから直接：
 ```bat

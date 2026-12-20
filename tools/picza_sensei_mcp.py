@@ -9,15 +9,22 @@ Wraps tools/picza_sensei.py and tools/picza_filters.py. Tools:
   filter_cloud  - run filters, each on a chosen region, and save a new PLY
   make_mesh     - polygon mesh from a scan (Dr.PICZA3's ポリゴンメッシュを生成), saved as STL
 
-Run (stdio):  py -3.12 tools/picza_sensei_mcp.py
-Env: LPX_PORT (default COM9)
+Run (stdio):  py -3.12 tools/picza_sensei_mcp.py [--com COM9]
+Run (HTTP, for other PCs on the LAN):
+              py -3.12 tools/picza_sensei_mcp.py --http [--host 0.0.0.0] [--port 8765] [--com COM9]
+              Clients connect to http://<this PC>:8765/mcp with "Authorization: Bearer <token>".
+              The token is --token, else PICZA_TOKEN, else one made once and kept in .picza_token.
+Serial port: --com, else LPX_PORT, else the one chosen in the GUI's 環境設定, else COM9.
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 import datetime
+import hmac
 import os
 import pathlib
+import secrets
 import sys
 import threading
 
@@ -31,7 +38,33 @@ from picza_sensei import LPX, LPXError, rings_to_points, rotary_scan, write_ply 
 import picza_filters as pf  # noqa: E402
 import picza_mesh as pm  # noqa: E402
 
-DEFAULT_PORT = os.environ.get("LPX_PORT", "COM9")
+
+
+def _gui_port() -> str | None:
+    """The port chosen in the GUI's 環境設定 (QSettings seiton-ui/picza-sensei, scanner/port)."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\seiton-ui\picza-sensei\scanner") as k:
+            return str(winreg.QueryValueEx(k, "port")[0]) or None
+    except OSError:
+        return None
+    except ImportError:          # not Windows
+        return None
+
+
+def _args(argv=None):
+    ap = argparse.ArgumentParser(description="PICZA先生 MCP server")
+    ap.add_argument("--com", help="serial port of the LPX-250 (default: LPX_PORT, the GUI's choice, COM9)")
+    ap.add_argument("--http", action="store_true", help="serve over HTTP (Streamable HTTP) instead of stdio")
+    ap.add_argument("--host", default="0.0.0.0", help="address to listen on with --http (default 0.0.0.0 = every network)")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PICZA_HTTP_PORT", 8765)),
+                    help="TCP port to listen on with --http (default 8765, or PICZA_HTTP_PORT)")
+    ap.add_argument("--token", help="bearer token clients must send (default PICZA_TOKEN, else .picza_token)")
+    return ap.parse_args(argv)
+
+
+ARGS = _args() if __name__ == "__main__" else _args([])
+DEFAULT_PORT = ARGS.com or os.environ.get("LPX_PORT") or _gui_port() or "COM9"
 HEIGHT_MAX_MM = 406.4
 _busy = threading.Lock()
 
@@ -231,5 +264,58 @@ def make_mesh(path: str, gap: float = 0.5, detail: float = 0.7, solid: bool = Fa
         return {"error": str(e)}
 
 
+TOKEN_FILE = ROOT / ".picza_token"
+
+
+def _token(given: str | None) -> str:
+    tok = given or os.environ.get("PICZA_TOKEN")
+    if tok:
+        return tok
+    if TOKEN_FILE.is_file():
+        tok = TOKEN_FILE.read_text(encoding="utf-8").strip()
+        if tok:
+            return tok
+    tok = secrets.token_urlsafe(24)
+    TOKEN_FILE.write_text(tok + "\n", encoding="utf-8")
+    return tok
+
+
+class BearerAuth:
+    """ASGI middleware: every HTTP request needs "Authorization: Bearer <token>"."""
+
+    def __init__(self, app, token: str):
+        self.app, self.expected = app, f"Bearer {token}".encode()
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            got = dict(scope.get("headers") or []).get(b"authorization", b"")
+            if not hmac.compare_digest(got, self.expected):
+                await send({"type": "http.response.start", "status": 401,
+                            "headers": [(b"content-type", b"text/plain; charset=utf-8"),
+                                        (b"www-authenticate", b"Bearer")]})
+                await send({"type": "http.response.body", "body": "token required\n".encode()})
+                return
+        await self.app(scope, receive, send)
+
+
+def serve_http(host: str, port: int, token: str) -> None:
+    import socket
+    import uvicorn
+    app = BearerAuth(server.streamable_http_app(host=host), token)
+    names = {socket.gethostname()}
+    try:
+        names |= {a[4][0] for a in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
+    except OSError:
+        pass
+    print(f"PICZA先生 (MCP over HTTP) — scanner on {DEFAULT_PORT}", file=sys.stderr)
+    for n in sorted(names):
+        print(f"  http://{n}:{port}/mcp", file=sys.stderr)
+    print(f"  token: {token}", file=sys.stderr)
+    uvicorn.run(app, host=host, port=port, log_level="warning")
+
+
 if __name__ == "__main__":
-    server.run()
+    if ARGS.http:
+        serve_http(ARGS.host, ARGS.port, _token(ARGS.token))
+    else:
+        server.run()

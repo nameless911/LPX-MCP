@@ -3,3 +3,5 @@ backup/
 drpicza/
 __pycache__/
 *.pyc
+# MCP を HTTP で出すときの合言葉（picza_sensei_mcp.py --http が作る）
+.picza_token

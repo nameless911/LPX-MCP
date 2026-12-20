@@ -40,11 +40,9 @@ import picza_icons as icons  # noqa: E402
 import picza_mesh as pm  # noqa: E402
 from picza_doc import Document, Obj  # noqa: E402
 from picza_dialogs import (AbnormalDialog, CoordWindow, FilterDialog, MeshDialog, OptionsDialog,  # noqa: E402
-                           ScanDialog, ScanListDock, ask_format, estimate, extra_css, fmt_time,
-                           load_view_options)
+                           PortDialog, ScanDialog, ScanListDock, ask_format, estimate, extra_css,
+                           fmt_time, load_port, load_view_options)
 from picza_view import View3D, inside  # noqa: E402
-
-PORT = "COM9"
 
 # (name, shortcut, elevation, azimuth, icon): pyqtgraph puts the camera at azimuth 0 on +X, -90 on -Y
 VIEWS = [
@@ -87,6 +85,7 @@ class Main(QMainWindow):
         self.sel = {}                          # uid -> selected cells (scan) or vertices (mesh)
         self.entries = []                      # what is on screen, for picking
         self._faces = {}                       # cache of scan meshes
+        self.port = load_port()                # 環境設定 → 通信ポート
         self.resize(1280, 860)
         self.setWindowTitle("PICZA先生")
 
@@ -115,6 +114,7 @@ class Main(QMainWindow):
                 ("スキャン…", "範囲とピッチを決めてスキャンする窓を開く（実機が動く）"),
                 ("状態を確認", "LPX-250 を探して 9600 bps の待機に戻し、状態を見る"),
                 ("中止", "スキャンを止める（ESC C を送って待機に戻す）"),
+                ("環境設定…", "LPX-250 をつないだ通信ポート（COM）を選ぶ"),
                 None,
                 ("終了", "PICZA先生を終了する"),
             ]),
@@ -169,6 +169,7 @@ class Main(QMainWindow):
             "スキャン…": self.open_dialog,
             "状態を確認": self.do_status,
             "中止": self.do_stop,
+            "環境設定…": self.open_port_settings,
             "元に戻す": self.undo,
             "やり直し": self.redo,
             "ポリゴンメッシュを生成…": self.make_mesh,
@@ -219,6 +220,9 @@ class Main(QMainWindow):
         self.coord = None
         self.lbl_now = QLabel("")
         self.statusBar().addPermanentWidget(self.lbl_now)
+        self.lbl_port = QLabel(self.port)
+        self.lbl_port.setToolTip("スキャナーの通信ポート（ファイル → 環境設定… で変える）")
+        self.statusBar().addPermanentWidget(self.lbl_port)
         self.statusBar().messageChanged.connect(lambda m: m or self.statusBar().showMessage(SCREEN_HINT))
         self.statusBar().showMessage(SCREEN_HINT)
         self.hover_timer = QTimer(self); self.hover_timer.setSingleShot(True); self.hover_timer.setInterval(40)
@@ -727,7 +731,19 @@ class Main(QMainWindow):
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         cap = ROOT / "captures" / f"{stamp}_gui_{tag}.jsonl"
         log = CaptureLog(cap)
-        return stamp, cap, log, LPX(PORT, log)
+        return stamp, cap, log, LPX(self.port, log)
+
+    def open_port_settings(self):
+        if self.busy:
+            self.statusBar().showMessage("スキャナーとやりとりしている間は、ポートを変えられません", 6000)
+            return
+        d = PortDialog(self, self.port)
+        if d.exec() == QDialog.Accepted:
+            p = d.apply()
+            if p:
+                self.port = p
+                self.lbl_port.setText(p)
+                self.log(f"通信ポートを {p} にしました")
 
     def do_status(self):
         if self.busy:

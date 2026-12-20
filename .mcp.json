@@ -2,8 +2,7 @@
   "mcpServers": {
     "picza-sensei": {
       "command": "py",
-      "args": ["-3.12", "tools/picza_sensei_mcp.py"],
-      "env": { "LPX_PORT": "COM9" }
+      "args": ["-3.12", "tools/picza_sensei_mcp.py"]
     }
   }
 }
