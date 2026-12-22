@@ -450,6 +450,31 @@ def _align(S: _Samples, T: _Samples, sideways: bool = False, max_mm: float = 3.0
     return {"used": True, **rep}
 
 
+def _align_all(S: list[_Samples], clouds: list[pf.Cloud]) -> list[dict]:
+    """Fit the scans to each other, in place."""
+    moved = []
+
+    def stack(ks):
+        return _Samples(*(np.concatenate([getattr(S[k], f) for k in ks]) for f in FIELDS))
+    # A single plane face cannot say how far it turned, but all of them share the table's
+    # frame: they move as one. Each rotary scan goes all the way round and is fitted alone.
+    planes = [k for k, c in enumerate(clouds) if c.faces]
+    rots = [k for k in range(len(S)) if k not in planes]
+    placed = rots[:1] or planes            # a rotary scan stays put if there is one
+    for ks in ([planes] if rots and planes else []) + [[k] for k in rots[1:]]:
+        G = stack(ks)
+        rep = _align(G, stack(placed), sideways=ks == planes)
+        moved.append({"scans": ks, **rep})
+        at = 0
+        for k in ks:
+            n = len(S[k].P)
+            for f in ("P", "n", "az"):
+                setattr(S[k], f, getattr(G, f)[at:at + n])
+            at += n
+        placed = placed + ks
+    return moved
+
+
 def _fuse(S: list[_Samples], dz: float, step: float, nz: int, nb: int):
     """Weighted radius of every grid cell: (cell numbers, radii, total weight, each scan's share)."""
     cell, val, wt, src = [], [], [], []
@@ -499,26 +524,7 @@ def merge(clouds: list[pf.Cloud], band=BAND_DEG, evidence: float = 0.25, align: 
     if len(clouds) < 2:
         raise ValueError("merging needs at least two scans")
     S = [_samples(c, band, evidence) for c in clouds]
-    moved = []
-    if align:
-        def stack(ks):
-            return _Samples(*(np.concatenate([getattr(S[k], f) for k in ks]) for f in FIELDS))
-        # A single plane face cannot say how far it turned, but all of them share the table's
-        # frame: they move as one. Each rotary scan goes all the way round and is fitted alone.
-        planes = [k for k, c in enumerate(clouds) if c.faces]
-        rots = [k for k in range(len(S)) if k not in planes]
-        placed = rots[:1] or planes            # a rotary scan stays put if there is one
-        for ks in ([planes] if rots and planes else []) + [[k] for k in rots[1:]]:
-            G = stack(ks)
-            rep = _align(G, stack(placed), sideways=ks == planes)
-            moved.append({"scans": ks, **rep})
-            at = 0
-            for k in ks:
-                n = len(S[k].P)
-                for f in ("P", "n", "az"):
-                    setattr(S[k], f, getattr(G, f)[at:at + n])
-                at += n
-            placed = placed + ks
+    moved = _align_all(S, clouds) if align else []
     dz = min(c.dz for c in clouds)
     rot = [c.step for c in clouds if not c.faces]
     r_med = float(np.median(np.hypot(*S[0].P[:, :2].T)))
@@ -617,3 +623,108 @@ def describe(s: dict) -> str:
     if s["mode"] == "rotary":
         return f"回転スキャン：{z}、{s['angle_pitch_deg']:g}°・{s['z_pitch_mm']:g} mm ごと"
     return f"平面スキャン：台 {s['angle_deg']:g}°、幅 {s['width_mm']:g} mm、{z}"
+
+
+# ---------------------------------------------------------------- merging without a grid
+def merge_points(clouds: list[pf.Cloud], band=BAND_DEG, evidence: float = 0.25, voxel_mm: float = 0.4,
+                 align: bool = True) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Merge scans into points with normals: (P, N, report). For any shape.
+
+    merge() keeps one radius per angle and height, so of a thin plate or a stand behind
+    it only one layer survives. Here every point stays where it is: normals point back
+    to the laser that saw them, points of low trust that contradict better ones nearby
+    are dropped, and the rest are averaged along their normal, by trust, one per voxel.
+    """
+    import open3d as o3d
+    S = [_samples(c, band, evidence) for c in clouds]
+    moved = _align_all(S, clouds) if align and len(S) > 1 else []
+    A = _Samples(*(np.concatenate([getattr(s, f) for s in S]) for f in FIELDS))
+    src = np.concatenate([np.full(len(s.P), k) for k, s in enumerate(S)])
+    w = np.where(A.bad, 0.02, np.maximum(A.w * (1 - A.noisy).clip(0.05) ** 2, 0.01))
+
+    # normals from the trusted points around, turned towards the laser
+    trusted = w > 0.35
+    if trusted.sum() < 100:
+        raise ValueError("too few trusted points to merge")
+    cell = float(max(voxel_mm, np.median(A.du), np.median(A.dz)))
+    pc = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(A.P[trusted]))
+    pc.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=3 * cell, max_nn=40))
+    Nt = np.asarray(pc.normals).copy()
+    az = np.radians(A.az); L = np.column_stack([np.cos(az), np.sin(az), np.zeros(len(az))])
+    Nt[(Nt * L[trusted]).sum(1) < 0] *= -1
+    tree = cKDTree(A.P[trusted])
+
+    # a doubtful point is judged by the good surface facing the same laser within 3 mm of it
+    N = np.zeros_like(A.P); N[trusted] = Nt
+    keep = trusted.copy()
+    q = np.where(~trusted)[0]
+    d, i = tree.query(A.P[q], k=12, distance_upper_bound=3.0)
+    near = np.isfinite(d)
+    j = np.where(near, i, 0)
+    face = (Nt[j] * L[q][:, None, :]).sum(-1) > 0.1
+    near &= face
+    off = np.abs(((A.P[q][:, None, :] - A.P[trusted][j]) * Nt[j]).sum(-1))
+    count = near.sum(1)
+    ranked = np.sort(np.where(near, off, np.inf), axis=1)      # the middle one of those that count
+    dist = np.where(count > 0, ranked[np.arange(len(q)), np.maximum(count - 1, 0) // 2], np.inf)
+    first = np.argmax(near, 1)
+    N[q] = np.where(count[:, None] > 0, Nt[j[np.arange(len(q)), first]], L[q])
+    alone = (count == 0) & ~A.bad[q] & (A.noisy[q] < 0.5)      # the only view of a steep or small part
+    keep[q] = ((count >= 3) & (dist < 0.25)) | alone
+    P, N, w, src = A.P[keep], N[keep], w[keep], src[keep]
+
+    # then everybody against everybody: out goes a point that the weight of its neighbours denies
+    tree = cKDTree(P)
+    fine = np.ones(len(P), bool)
+    for a in range(0, len(P), 200000):
+        b = min(len(P), a + 200000)
+        d, i = tree.query(P[a:b], k=32, distance_upper_bound=2.0 * cell)
+        ok = np.isfinite(d); i = np.where(ok, i, 0)
+        same = ok & ((N[i] * N[a:b, None, :]).sum(-1) > 0.5)
+        off = np.abs(((P[a:b, None, :] - P[i]) * N[i]).sum(-1))
+        g = np.where(same, w[i] ** 2, 0.0)
+        # its own weight counts among those for it, so a lone good point stays
+        fine[a:b] = (g * (off < 0.2)).sum(1) >= 0.5 * g.sum(1)
+    P, N, w, src = P[fine], N[fine], w[fine], src[fine]
+
+    # average along the normal over the points facing the same way, then one point per voxel
+    tree = cKDTree(P)
+    out = P.copy()
+    for a in range(0, len(P), 200000):
+        b = min(len(P), a + 200000)
+        d, i = tree.query(P[a:b], k=24, distance_upper_bound=1.5 * cell)
+        ok = np.isfinite(d); i = np.where(ok, i, 0)
+        same = ok & ((N[i] * N[a:b, None, :]).sum(-1) > 0.8)
+        h = ((P[i] - P[a:b, None, :]) * N[a:b, None, :]).sum(-1)
+        g = np.where(same & (np.abs(h) < 0.6), w[i] * np.exp(-0.5 * (np.where(ok, d, 0) / cell) ** 2), 0.0)
+        out[a:b] += N[a:b] * ((g * h).sum(1) / np.maximum(g.sum(1), 1e-12))[:, None]
+    side = np.round(N * 0.9).astype(np.int64) + 1             # opposite faces of a thin wall never share a voxel
+    key = np.column_stack([np.floor(out / voxel_mm).astype(np.int64), side])
+    _, inv = np.unique(key, axis=0, return_inverse=True)
+    inv = inv.ravel(); tot = np.bincount(inv, w)
+    Q = np.column_stack([np.bincount(inv, w * out[:, k]) / tot for k in range(3)])
+    M = np.column_stack([np.bincount(inv, w * N[:, k]) / tot for k in range(3)])
+    M /= np.maximum(np.linalg.norm(M, axis=1, keepdims=True), 1e-9)
+    return Q, M, {"points": len(Q), "used": [int((src == k).sum()) for k in range(len(S))],
+                  "measured": [len(s.P) for s in S], "suspect_points_in": [int(s.bad.sum()) for s in S],
+                  "alignment": moved}
+
+
+def mesh_points(P: np.ndarray, N: np.ndarray, reach_mm: float = 1.5, depth: int = 10):
+    """Screened Poisson surface through merged points, cut off reach_mm from the nearest point."""
+    import open3d as o3d
+    import trimesh
+    pc = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(P))
+    pc.normals = o3d.utility.Vector3dVector(N)
+    m, _ = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(pc, depth=depth, scale=1.1, linear_fit=True)
+    V, F = np.asarray(m.vertices), np.asarray(m.triangles)
+    d, _ = cKDTree(P).query(V)
+    F = F[(d[F] <= reach_mm).all(1)]
+    m = o3d.geometry.TriangleMesh(o3d.utility.Vector3dVector(V), o3d.utility.Vector3iVector(F))
+    which, size, _ = m.cluster_connected_triangles()           # crumbs: under 1 % of the biggest piece
+    size = np.asarray(size)
+    if len(size):
+        F = F[size[np.asarray(which)] >= 0.01 * size.max()]
+    t = trimesh.Trimesh(V, F, process=True)
+    t.remove_unreferenced_vertices()
+    return t

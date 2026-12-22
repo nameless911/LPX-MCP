@@ -177,6 +177,18 @@ py -3.12 tools\replay.py captures\XXXX_connect.jsonl --port COM9 --rtscts --dsrd
 - 実機が返したものは `captures\*_replay.jsonl` に残る
 - 実機がオレンジ点滅で止まったら、その場で中断してリセットしてから再開する
 
+## 通信が欠けたとき
+
+パケットが途中で欠けたり壊れたりしたら、`ESC D` で同じパケットを送り直してもらって続ける（最大3回）。
+そのたびに `captures\faults.jsonl` に、届いた中身・正しい中身・欠けた場所・Windows のエラーフラグ・信号線の状態を残す。
+GUI、MCP、コマンドのどれでスキャンしても記録される。
+
+```powershell
+py -3.12 tools\picza_faults.py
+```
+
+欠けた一覧と、その前後に Windows が記録したイベント（ディスクのエラーなど）が出る。`--backfill` を付けると、古い記録からも拾う。
+
 ## メモ
 
 - やることは TODO.md にまとめてある（RTS/CTS 未接続ケーブル問題、リセット線の引き出しなど）

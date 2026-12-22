@@ -24,6 +24,7 @@ import time
 import serial
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import picza_faults as faults  # noqa: E402
 from lpxlog import DEV2HOST, HOST2DEV, CaptureLog  # noqa: E402
 
 ESC = b"\x1b"
@@ -40,6 +41,8 @@ class LPXError(RuntimeError):
 class LPX:
     def __init__(self, port: str, log: CaptureLog | None = None):
         self.log = log
+        self.packets = self.faults = 0       # for captures/faults.jsonl (picza_faults)
+        faults.watch_port_errors()
         self.p = serial.Serial(port, 9600, timeout=0.2, rtscts=True, dsrdtr=True,
                                write_timeout=3)
         time.sleep(0.2)
@@ -48,6 +51,10 @@ class LPX:
             self.log.data(DEV2HOST, junk)
 
     def close(self) -> None:
+        if self.packets:
+            faults.append({"kind": "scan", "capture": self.log.path.name if self.log else None,
+                           "packets": self.packets, "faults": self.faults,
+                           "flags": faults.take_flags(self.p), "lines": faults.lines(self.p)})
         self.p.close()
 
     # -- low level ---------------------------------------------------------
@@ -148,16 +155,49 @@ class LPX:
             return f"found at {baud} (status {st}), now 9600"
         raise LPXError("scanner does not answer ESC S at 9600 or 115200")
 
-    def packet(self, timeout: float = 15.0) -> list[int]:
+    def packet(self, timeout: float = 15.0, retries: int = 3) -> list[int]:
+        """Ask for the next packet. One that arrives short or damaged is asked for again with
+        ESC D (the same packet once more): a cable without RTS/CTS loses a few bytes now
+        and then, which used to end a half-hour scan (2026-12-22: 123 of 128 bytes)."""
+        faults.take_flags(self.p)
         self._send(ESC + b"G")
-        pk = self._read_n(PACKET, timeout)
-        if len(pk) != PACKET:
-            raise LPXError(f"short packet: {len(pk)} bytes")
-        w = struct.unpack(">64H", pk)
-        if (sum(w[:63]) + w[63]) & 0xFFFF != 0xFFFF:
-            raise LPXError("packet checksum mismatch")
-        return list(w[:63])
-
+        broken = None                                # the record of a bad packet, until the right one is here
+        for left in range(retries, -1, -1):
+            # after the first bytes the rest follow at once; do not wait out the whole time for lost ones
+            t0 = last = time.time(); pk = b""; came = []
+            while len(pk) < PACKET and time.time() - last < (1.0 if pk else timeout):
+                got = self.p.read(PACKET - len(pk))
+                if got:
+                    pk += got; last = time.time()
+                    came.append([round(1000 * (last - t0)), len(got)])
+            if pk and self.log:
+                self.log.data(DEV2HOST, pk)
+            why = "no answer" if not pk else f"short packet: {len(pk)} bytes" if len(pk) != PACKET else ""
+            if not why:
+                w = struct.unpack(">64H", pk)
+                if (sum(w[:63]) + w[63]) & 0xFFFF != 0xFFFF:
+                    why = "packet checksum mismatch"
+            if not why:
+                self.packets += 1
+                if broken:
+                    broken.update(good=pk.hex(" "), gap=faults.gap(bytes.fromhex(broken["got"]), pk), resent=True)
+                    faults.append(broken)
+                return list(w[:63])
+            if broken:                               # the resend was bad too: its own line
+                faults.append(broken)
+            self.faults += 1
+            broken = {"kind": "fault", "wall": datetime.datetime.now().isoformat(timespec="milliseconds"),
+                      "capture": self.log.path.name if self.log else None, "packet": self.packets + 1, "why": why,
+                      "n": len(pk), "got": pk.hex(" "), "baud": self.p.baudrate, "flags": faults.take_flags(self.p),
+                      "lines": faults.lines(self.p), "came_ms": came,
+                      "stall_ms": max((b[0] - a[0] for a, b in zip(came, came[1:])), default=0), "resent": False}
+            if not left or not pk:
+                faults.append(broken)
+                raise LPXError(why)
+            time.sleep(0.1); self.p.read(65536)      # nothing of the broken one may stay behind
+            if self.log:
+                self.log.write("resend", why=why)
+            self._send(ESC + b"D")
 
 def rotary_scan(lpx: LPX, height: int, pitch_a: int, pitch_z: int,
                 progress=print, should_stop=lambda: False, on_ring=None, sd: int = 1,
