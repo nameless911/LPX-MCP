@@ -36,6 +36,9 @@ Dr.PICZA3 も DLL も使わずに、LPX-250 と直接話す MCP サーバー。�
 - `list_filters()`：使えるフィルターと、領域の指定のしかた
 - `filter_cloud(path, steps, output_name)`：フィルターを順番にかけて、新しい PLY を `scans/` に保存する（元のファイルは残す）。各段に領域（`z_min`・`z_max`・`angle_from`・`angle_to`・`r_min`・`r_max`）を付けられる。フィルターは `remove_spikes`・`median`・`gaussian`・`bilateral`（段差や筋を残す）・`fill_holes`・`delete`・`remove_specular`（ツヤ面の鏡面反射のトゲだけ）。`remove_spikes` と `remove_specular` には上限 `max_mm` も付けられる。ならす前に `remove_spikes` をかける（ならすフィルターはトゲを段差とみなして残すため）。中身は `tools/picza_filters.py`
 
+- `check_faces(path, mode)`：つやのある面でレーザーが跳ね返って測れていない所を見つけて、撮り直すスキャンを提案する（スキャナーは動かさない）。角度の根拠は `docs/protocol_notes.md`
+- `rescan(path, scans)`：提案されたスキャンを実機で撮って、元のスキャンに重ねる。物を動かしていないことが条件
+- `merge_clouds(paths)`：同じ物の複数のスキャンを、点ごとの信用度で重みをつけて 1 つにまとめる。中身は `tools/picza_merge.py`
 - `make_mesh(path, gap, detail, solid, binary, output_name)`：スキャンからポリゴンメッシュを作って STL で保存する（Dr.PICZA3 の「ポリゴンメッシュを生成」を作り直したもの。下を参照）
 
 ### GUI（PICZA先生の画面）
@@ -60,7 +63,7 @@ Dr.PICZA3 も DLL も使わずに、LPX-250 と直接話す MCP サーバー。�
 
 ほかに「フィルター」（F7）：とんがり具合の分布を見て消す範囲を選び、トゲの固まりごとに消す／残すを決められる。アイコンは Dr.PICZA3 の絵柄を SVG で描き直したもので、ダーク／ライトに合わせて色が変わる。
 
-コードの分け方：`picza_gui.py`（画面）、`picza_view.py`（立体表示と選択）、`picza_dialogs.py`（窓）、`picza_doc.py`（スキャンリストと元に戻す）、`picza_mesh.py`（ポリゴン化・不正面・書き出し）、`picza_filters.py`（フィルター）、`picza_icons.py`（アイコン）。Dr.PICZA3 にあって、まだないもの：再スキャン（範囲指定の命令 IW2 の読み解きが要る）、平面スキャン、PIX 形式、.pij への保存、印刷。
+コードの分け方：`picza_gui.py`（画面）、`picza_view.py`（立体表示と選択）、`picza_dialogs.py`（窓）、`picza_doc.py`（スキャンリストと元に戻す）、`picza_mesh.py`（ポリゴン化・不正面・書き出し）、`picza_filters.py`（フィルター）、`picza_merge.py`（あかん面・撮り直し・重ね合わせ）、`picza_icons.py`（アイコン）。Dr.PICZA3 にあって、まだないもの：再スキャン（範囲指定の命令 IW2 の読み解きが要る）、平面スキャン、PIX 形式、.pij への保存、印刷。
 
 通信ポートは GUI の「ファイル → 環境設定…」で選ぶ（見つかった COM の一覧から選ぶか、打ち込む）。選んだポートはステータスバーの右端に出て、次に開いたときも使われる。
 

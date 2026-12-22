@@ -40,9 +40,10 @@ from picza_sensei import (LPX, PREVIEW_PITCH, plane_points, plane_scan, preview_
 import picza_autosave as autosave  # noqa: E402
 import picza_filters as pf  # noqa: E402
 import picza_icons as icons  # noqa: E402
+import picza_merge as mg  # noqa: E402
 import picza_mesh as pm  # noqa: E402
 from picza_doc import Document, Obj  # noqa: E402
-from picza_dialogs import (AbnormalDialog, CoordWindow, FilterDialog, MeshDialog, OptionsDialog,  # noqa: E402
+from picza_dialogs import (AbnormalDialog, BadFacesDialog, CoordWindow, FilterDialog, MeshDialog, OptionsDialog,  # noqa: E402
                            PortDialog, ScanDialog, plane_estimate, ScanListDock, ask_format, estimate, extra_css,
                            fmt_time, load_negative, load_port, load_view_options)
 from picza_monitor import SerialMonitor  # noqa: E402
@@ -142,6 +143,9 @@ class Main(QMainWindow):
                 ("ミラー", "左右（X）を反転する"),
                 ("不正面を除去…", "センサーから見て真横に近い面や、長く渡る面を取り除く"),
                 None,
+                ("あかん面を調べる…", "レーザーが跳ね返って測れていない面を見つけて、別の撮り方で撮り直す"),
+                ("スキャンを重ねる", "表示しているスキャンを、点ごとの信用度で重みをつけて 1 つにまとめる"),
+                None,
                 ("フィルター…", "トゲ取りやならしを選び、変わる所を「ここやで」で下見してからかける"),
             ]),
             ("表示", [
@@ -170,7 +174,7 @@ class Main(QMainWindow):
                 ("選んだ点を削除", "選んだ範囲の点（ポリゴンなら面）を消す"),
             ]),
             ("ヘルプ", [("使い方", "画面の読み方を下に出す")]),
-        ], shortcuts={"スキャン…": "F5", "状態を確認": "F6", "中止": "Esc", "フィルター…": "F7", "シリアルモニタ": "F8",
+        ], shortcuts={"スキャン…": "F5", "状態を確認": "F6", "中止": "Esc", "フィルター…": "F7", "あかん面を調べる…": "F9", "シリアルモニタ": "F8",
                       "やり直し": "Ctrl+Y", "画面フィット": "Home", "平行投影": "T", "選んだ点を削除": "Del",
                       **{f"{n}から": k for n, k, *_ in VIEWS}}, handlers={
             "新規作成": self.new_doc,
@@ -192,6 +196,8 @@ class Main(QMainWindow):
             "凹凸反転": lambda: self.transform("invert"),
             "ミラー": lambda: self.transform("mirror"),
             "不正面を除去…": self.remove_abnormal,
+            "あかん面を調べる…": self.open_bad_faces,
+            "スキャンを重ねる": self.merge_scans,
             "フィルター…": self.open_filters,
             "上面図": lambda: self.view3d.look_from(90, -90),
             "正面図": lambda: self.view3d.look_from(0, -90),
@@ -689,6 +695,33 @@ class Main(QMainWindow):
         self.filter_dialog.rebuild()
         self.filter_dialog.show(); self.filter_dialog.raise_(); self.filter_dialog.activateWindow()
 
+    def open_bad_faces(self):
+        if self.doc.cur is None or self.doc.cur.cloud is None:
+            self.statusBar().showMessage("調べるスキャンを、スキャンリストで選んでください", 6000)
+            return
+        if not hasattr(self, "bad_faces_dialog"):
+            self.bad_faces_dialog = BadFacesDialog(self)
+        d = self.bad_faces_dialog
+        d.refresh(); d.show(); d.raise_(); d.activateWindow()
+
+    def merge_scans(self):
+        """The visible scans -> one new object; the current one is the reference."""
+        if self.busy:
+            return
+        objs = [o for _, o in self.doc.visible() if o.cloud is not None]
+        if len(objs) < 2:
+            self.statusBar().showMessage("重ねるスキャンを、スキャンリストで 2 つ以上表示してください", 8000)
+            return
+        if self.doc.cur in objs:
+            objs.sort(key=lambda o: o is not self.doc.cur)
+        self._run(lambda: self._merged(objs), doing="スキャンを重ねています…")
+
+    @staticmethod
+    def _merged(objs, band=mg.BAND_DEG, evidence=0.25):
+        name = f"{objs[0].name} ＋{len(objs) - 1}"
+        cloud, rep = mg.merge([o.cloud for o in objs], band, evidence, name=name)
+        return {"kind": "merge", "from": objs, "cloud": cloud, "rep": rep}
+
     # ------------------------------------------------------------ view
     def set_mode(self, mode):
         self.view3d.mode = mode
@@ -990,12 +1023,62 @@ class Main(QMainWindow):
             out = ROOT / "scans" / f"{stamp}_plane.ply"
             out.parent.mkdir(exist_ok=True)
             write_ply(out, pts)
+            cloud = mg.plane_cloud(mg.faces_from_scan(faces, px, pz)) if pts else None
+            if cloud is not None:
+                pf.save_faces(cloud, out)      # the faces as measured, next to the PLY
             return {"kind": "scan", "ply": out, "pts": pts, "rings": sum(len(r) for _, _, r in faces),
                     "unit": "行", "stamp": stamp,
                     "cond": (f"平面スキャン：{len(faces)} 面、幅 {2 * w * 25.4 / 160:.0f} mm、高さ 0〜{h * 0.2:.1f} mm、"
                              f"横 {px * 25.4 / 160:.2f} mm・高さ {pz * 0.2:g} mm ごと"),
-                    "stopped": self.stop_flag.is_set(), "log": cap, "cloud": None}
+                    "stopped": self.stop_flag.is_set(), "log": cap, "cloud": cloud}
         self._run(work, scanning=True, doing="平面スキャン中…")
+
+    def do_rescan(self, src, scans, band, evidence):
+        """Take the planned scans, add each to the scan list, and lay them all on src. True once started."""
+        if self.busy or not scans:
+            return False
+        if QMessageBox.question(
+                self, "撮り直して重ねる",
+                f"「{src.name}」を撮ったときから、物を動かしていませんか？\n動かしていると、うまく重なりません。\n\n"
+                + "\n".join(mg.describe(s) for s in scans) + "\n\n実機が動きます。",
+                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes) != QMessageBox.Yes:
+            return False
+        self.stop_flag.clear()
+        rows = [-(-(u["height"] - u["bottom"]) // u["pz"]) + 1 for u in map(mg.scan_units, scans)]
+        self.live, self.live_info, self.live_kind = [], (sum(rows), 0.0, scans[0]["z_pitch_mm"]), "plane"
+        self.view3d.clear_live()
+        self.dialog.bar.setRange(0, sum(rows)); self.dialog.bar.setValue(0)
+        msg, neg = self.bridge.message, load_negative()
+
+        def work():
+            stamp, cap, log, lpx = self._open("rescan")
+            new = []
+            try:
+                for k, s in enumerate(scans):
+                    if self.stop_flag.is_set():
+                        break
+                    msg.emit(f"撮り直し {k + 1}/{len(scans)}　{mg.describe(s)}")
+                    done = sum(rows[:k])
+
+                    def on_points(i, P, done=done):
+                        self.bridge.ring.emit(i, P)
+                        self.bridge.progress.emit(done + i + 1, sum(rows))
+                    c = mg.run_scan(lpx, s, lambda t: None if "packet " in t else msg.emit(t),
+                                    self.stop_flag.is_set, on_points, neg)
+                    if c is None:
+                        continue
+                    c.name = f"撮り直し {stamp[9:11]}:{stamp[11:13]} #{k + 1}"
+                    pf.save(c, ROOT / "scans" / f"{stamp}_rescan{k + 1}.ply")
+                    new.append(Obj(c.name, cloud=c, info=mg.describe(s), visible=False))
+            finally:
+                lpx.close(); log.close()
+            if not new:
+                raise RuntimeError("撮り直しでは何も見えませんでした")
+            r = self._merged([src] + new, band, evidence)
+            r["new"], r["stopped"] = new, self.stop_flag.is_set()
+            return r
+        self._run(work, scanning=True, doing="撮り直し中…")
+        return True
 
     def do_preview(self):
         """Dr.PICZA3's プレビュー: a coarse scan of the whole height that stops above the object."""
@@ -1083,6 +1166,21 @@ class Main(QMainWindow):
             return
         if r["kind"] == "status":
             self.log(f"{r['ident']}　状態 {r['status']}（{'待機' if r['status'] == 0 else '待機ではない'}）")
+        elif r["kind"] == "merge":
+            for o in r.get("new", []):
+                self.doc.add(o, "撮り直し")
+            rep, c = r["rep"], r["cloud"]
+            for i, o in list(enumerate(self.doc.objs)):      # show the result, not what went into it
+                if any(o.uid == s.uid for s in r["from"]):
+                    self.doc.set_visible(i, False)
+            self.doc.add(Obj(c.name, cloud=c, info="重ねたスキャン：" + "、".join(o.name for o in r["from"])), "スキャンを重ねる")
+            self.view_kind = "scan"
+            self.acts["スキャンデータ"].setChecked(True)
+            off = [a["why"] for a in rep["alignment"] if not a["used"]]
+            self.log(f"{len(r['from'])} 件を重ねました：{rep['points']:,} 点"
+                     + ("（途中で中止した分まで）" if r.get("stopped") else "")
+                     + (f"。位置合わせなしで重ねたもの {len(off)} 件（{off[0]}）" if off else ""))
+            self.after_edit(f"重ねました：{c.name}")
         elif r["kind"] == "mesh":
             new = {i: o for i, (o, rep) in r["out"].items()}
             self.doc.replace_many(new, "ポリゴンメッシュを生成")

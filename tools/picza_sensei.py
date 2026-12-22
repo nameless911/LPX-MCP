@@ -161,11 +161,12 @@ class LPX:
 
 def rotary_scan(lpx: LPX, height: int, pitch_a: int, pitch_z: int,
                 progress=print, should_stop=lambda: False, on_ring=None, sd: int = 1,
-                ) -> tuple[list[int], list[tuple[int, list[int]]]]:
+                bottom: int = 0) -> tuple[list[int], list[tuple[int, list[int]]]]:
     """Run a rotary scan with Dr.PICZA3's sequence. Returns (header, rings).
 
     on_ring(index, start, values) is called from this thread as soon as each
     ring has fully arrived, bottom ring first (for showing the scan as it grows).
+    bottom, height: the first and last ring's height, 0.2 mm units.
     """
     progress(lpx.recover())
     ident = lpx.query(b"F;")
@@ -176,7 +177,7 @@ def rotary_scan(lpx: LPX, height: int, pitch_a: int, pitch_z: int,
     lpx.set_baud(115200, 128, 1)
     try:
         lpx.command(b"AC0;")
-        lpx.command(f"IW2,0,0,-1200,1800,{height},5120;".encode())
+        lpx.command(f"IW2,0,{bottom},-1200,1800,{height},5120;".encode())
         lpx.command(f"PT{pitch_a},{pitch_z};".encode())
         lpx.command(f"SD{sd};".encode())
         if lpx.status() != 0:
@@ -185,7 +186,7 @@ def rotary_scan(lpx: LPX, height: int, pitch_a: int, pitch_z: int,
         per_ring = 1800 // pitch_a
         layout = ring_layout(sd, per_ring)
         lead, ring_words, step = layout
-        n_rings = -(-height // pitch_z) + 1     # the scanner rounds the top up (632/5 -> 128 rings)
+        n_rings = -(-(height - bottom) // pitch_z) + 1     # the scanner rounds the top up (632/5 -> 128 rings)
         total = HEADER_WORDS + lead + n_rings * ring_words
         n_packets = -(-total // 63)
         progress(f"scan started: {n_rings} rings x {per_ring} points, {n_packets} packets")
@@ -250,11 +251,11 @@ def wait_ready(lpx: LPX, timeout: float = 60.0) -> None:
 
 
 def plane_scan(lpx: LPX, half_width: int, height: int, pitch_x: int, pitch_z: int,
-               angles=(0,), progress=print, should_stop=lambda: False, on_row=None):
+               angles=(0,), progress=print, should_stop=lambda: False, on_row=None, bottom: int = 0):
     """Plane scan of one or more faces. Returns [(angle, header, rows)], rows = [(start, values)].
 
     angles are table angles in 0.2 deg (450 = 90 deg). on_row(face, index, start, values)
-    is called as each row arrives.
+    is called as each row arrives. bottom, height: first and last row, 0.2 mm units.
     """
     progress(lpx.recover())
     ident = lpx.query(b"F;")
@@ -264,7 +265,7 @@ def plane_scan(lpx: LPX, half_width: int, height: int, pitch_x: int, pitch_z: in
         raise LPXError("scanner not ready (ESC S != 0)")
     per_row = 2 * half_width + 1
     layout = (0, per_row + 1, per_row)
-    n_rows = -(-height // pitch_z) + 1
+    n_rows = -(-(height - bottom) // pitch_z) + 1
     n_packets = -(-(HEADER_WORDS + n_rows * (per_row + 1)) // 63)
     faces = []
     lpx.set_baud(115200, 128, 1)
@@ -273,7 +274,7 @@ def plane_scan(lpx: LPX, half_width: int, height: int, pitch_x: int, pitch_z: in
             if should_stop():
                 break
             lpx.command(b"AC1;")
-            lpx.command(f"IW2,{-half_width},0,-1200,{half_width},{height},5120;".encode())
+            lpx.command(f"IW2,{-half_width},{bottom},-1200,{half_width},{height},5120;".encode())
             lpx.command(f"PT{pitch_x},{pitch_z};".encode())
             lpx.command(b"SD1;")
             lpx._send(f"RO1,{angle},0;".encode())

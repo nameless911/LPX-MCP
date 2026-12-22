@@ -6,6 +6,7 @@
                    and per-patch keep / remove
   MeshDialog       ポリゴン化オプション (隙間, 細部の再現力, ソリッド化)
   AbnormalDialog   不正面を除去 (angle to the scan direction, edge length)
+  BadFacesDialog   あかん面 (patches the scanner could not see, what to re-scan)
   OptionsDialog    オプション (colours, back faces)
   PortDialog       環境設定 (the scanner's serial port)
   CoordWindow      座標値と距離
@@ -25,7 +26,7 @@ import numpy as np  # noqa: E402
 import pyqtgraph as pg  # noqa: E402
 from PySide6.QtCore import QSettings, Qt, QTimer, Signal  # noqa: E402
 from PySide6.QtGui import QColor  # noqa: E402
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog,  # noqa: E402
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog,  # noqa: E402
                                QDialogButtonBox, QDockWidget, QDoubleSpinBox, QFormLayout, QFrame,
                                QGridLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
                                QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QSlider,
@@ -34,6 +35,7 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QComboBox,
 from seiton.theme import COLORS  # noqa: E402
 
 import picza_filters as pf  # noqa: E402
+import picza_merge as mg  # noqa: E402
 import picza_mesh as pm  # noqa: E402
 from picza_sensei import HEADER_WORDS, plane_units  # noqa: E402
 from PySide6.QtWidgets import QSpinBox  # noqa: E402
@@ -922,6 +924,119 @@ class AbnormalDialog(QDialog):
                 groups.append(("remove", P, _clusters(gone, o.cloud, "不正面", "remove", top=2)))
         self.main.view3d.set_preview(groups, f"不正面を除去：消える点 {total:,} 点")
         self.result.setText(f"消える点 {total:,} 点（どの面にも残らない点）")
+
+
+class BadFacesDialog(QDialog):
+    """あかん面: where the current scan cannot be trusted, and the scans that would re-take it."""
+
+    def __init__(self, main):
+        super().__init__(main)
+        self.main = main
+        self.result_plan = None
+        self.src = None                        # the Obj the plan was made for
+        self.setWindowTitle("あかん面を調べる")
+        self.resize(520, 560)
+        lay = QVBoxLayout(self)
+        note = QLabel("つやのある面は、レーザーに対して決まった角度になると、光が受光部にまっすぐ跳ね返って、"
+                      "点が欠けたり飛んだりします。その面を見つけて、別の撮り方で撮り直します。")
+        note.setWordWrap(True); lay.addWidget(note)
+        form = QFormLayout()
+        self.lo, self.hi = QDoubleSpinBox(), QDoubleSpinBox()
+        row = QHBoxLayout()
+        for w, v in ((self.lo, mg.BAND_DEG[0]), (self.hi, mg.BAND_DEG[1])):
+            w.setRange(-30, 30); w.setSingleStep(0.5); w.setDecimals(1); w.setSuffix("°"); w.setValue(v)
+            w.valueChanged.connect(lambda *_: self.timer.start())
+        row.addWidget(self.lo); row.addWidget(QLabel("〜")); row.addWidget(self.hi); row.addStretch(1)
+        form.addRow("跳ね返る角度", row)
+        self.evid = _slider("少しの荒れでも", "ひどい所だけ", 25)
+        self.evid.slider.valueChanged.connect(lambda *_: self.timer.start())
+        form.addRow("荒れ具合", self.evid)
+        self.mode = QComboBox()
+        for text, key in (("もう片方の撮り方で（おすすめ）", "other"), ("平面スキャンで", "plane"), ("回転スキャンで", "rotary")):
+            self.mode.addItem(text, key)
+        self.mode.currentIndexChanged.connect(lambda *_: self.refresh())
+        form.addRow("撮り直し方", self.mode)
+        lay.addLayout(form)
+        lay.addWidget(heading("撮り直すスキャン（チェックした分だけ撮る）"))
+        self.list = QListWidget(); lay.addWidget(self.list, 1)
+        self.list.itemChanged.connect(lambda *_: self.update_total())
+        self.result = QLabel(""); self.result.setWordWrap(True); lay.addWidget(haze(self.result))
+        btns = QHBoxLayout()
+        self.b_drop = QPushButton("この面の点を消す"); self.b_drop.clicked.connect(self.drop)
+        self.b_go = QPushButton("撮り直して重ねる"); self.b_go.setProperty("primary", True); self.b_go.clicked.connect(self.go)
+        close = QPushButton("閉じる"); close.clicked.connect(self.close)
+        btns.addWidget(self.b_drop); btns.addStretch(1); btns.addWidget(close); btns.addWidget(self.b_go)
+        lay.addLayout(btns)
+        self.timer = QTimer(self); self.timer.setSingleShot(True); self.timer.setInterval(400)
+        self.timer.timeout.connect(self.refresh)
+        self.finished.connect(lambda *_: self.main.view3d.clear_preview())
+
+    def band(self):
+        return min(self.lo.value(), self.hi.value()), max(self.lo.value(), self.hi.value())
+
+    def evidence(self):
+        return 0.05 + 0.8 * self.evid.slider.value() / 100
+
+    def refresh(self):
+        """Work the plan out again and show it in the 3D view."""
+        self.src = o = self.main.doc.cur
+        self.list.blockSignals(True); self.list.clear()
+        if o is None or o.cloud is None:
+            self.result_plan = None
+            self.result.setText("調べるスキャンを、スキャンリストで選んでください。")
+        else:
+            QApplication.setOverrideCursor(Qt.WaitCursor)      # some seconds on a fine, tall scan
+            try:
+                r = mg.plan(o.cloud, self.band(), self.evidence(), self.mode.currentData())
+            finally:
+                QApplication.restoreOverrideCursor()
+            self.result_plan = r
+            for s in r["scans"]:
+                it = QListWidgetItem(f"{mg.describe(s)}\n　あかん面 {len(s['patches'])} か所、{fmt_time(mg_seconds(s))}")
+                it.setFlags(it.flags() | Qt.ItemIsUserCheckable); it.setCheckState(Qt.Checked)
+                it.setData(Qt.UserRole, s); self.list.addItem(it)
+            q = r["patches"]
+            P = np.concatenate([x["points"] for x in q]) if q else np.zeros((0, 3))
+            tips = [(x["center"], f"ここ、あかんで\n{x['area_mm2']:.0f} mm²") for x in q[:4]]
+            self.main.view3d.set_preview([("remove", P, tips)] if q else [],
+                                         f"あかん面：{len(q)} か所、合わせて {sum(x['area_mm2'] for x in q):.0f} mm²")
+        self.list.blockSignals(False)
+        self.update_total()
+
+    def chosen(self):
+        items = [self.list.item(i) for i in range(self.list.count())]
+        return [it.data(Qt.UserRole) for it in items if it.checkState() == Qt.Checked]
+
+    def update_total(self):
+        r, todo = self.result_plan, self.chosen()
+        if r is not None:
+            if not r["patches"]:
+                self.result.setText("あかん面は見つかりませんでした。")
+            else:
+                self.result.setText(f"{len(r['patches'])} か所見つかりました。撮り直すのは {len(todo)} 回、"
+                                    f"{fmt_time(sum(map(mg_seconds, todo)))}。物は動かさないでください。")
+        self.b_drop.setEnabled(bool(r and r["patches"]))
+        self.b_go.setEnabled(bool(todo) and not self.main.busy)
+
+    def drop(self):
+        if self.src is None or self.main.doc.cur is not self.src:
+            return self.refresh()
+        c, n = mg.drop_suspect(self.src.cloud, self.band(), self.evidence())
+        self.main.push_cloud(c, f"あかん面の点を {n:,} 点消しました")
+        self.refresh()
+
+    def go(self):
+        if self.src is None or self.main.doc.cur is not self.src:
+            return self.refresh()
+        if self.main.do_rescan(self.src, self.chosen(), self.band(), self.evidence()):
+            self.close()
+
+
+def mg_seconds(s):
+    """About how long a planned scan takes."""
+    u = mg.scan_units(s)
+    rows = -(-(u["height"] - u["bottom"]) // u["pz"]) + 1
+    return rows * SEC_PER_TURN + 10 if s["mode"] == "rotary" else rows * SEC_PER_PLANE_ROW + SEC_PER_FACE + 5
 
 
 class OptionsDialog(QDialog):

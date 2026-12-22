@@ -27,6 +27,9 @@ def snapshot(objs, current) -> dict:
         if o.cloud is not None:
             arrays[f"G{k}"] = o.cloud.G
             m["cloud"] = {"dz": o.cloud.dz, "step": o.cloud.step, "name": o.cloud.name}
+            if o.cloud.faces:
+                m["cloud"]["faces"] = [(f.angle, f.dx, f.dz) for f in o.cloud.faces]
+                arrays.update({f"D{k}_{i}": f.D for i, f in enumerate(o.cloud.faces)})
         if o.mesh is not None:
             arrays[f"V{k}"] = np.asarray(o.mesh.vertices)
             arrays[f"F{k}"] = np.asarray(o.mesh.faces)
@@ -53,6 +56,9 @@ def read(path: pathlib.Path) -> tuple[list[Obj], int]:
             if "cloud" in m:
                 c = m["cloud"]
                 cloud = Cloud(z[f"G{k}"], c["dz"], c["step"], c.get("name", ""))
+                if c.get("faces"):
+                    from picza_merge import Face
+                    cloud.faces = [Face(z[f"D{k}_{i}"], *f) for i, f in enumerate(c["faces"])]
             if f"V{k}" in z:
                 import trimesh
                 mesh = trimesh.Trimesh(z[f"V{k}"], z[f"F{k}"], process=False)

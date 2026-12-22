@@ -7,6 +7,9 @@ Wraps tools/picza_sensei.py and tools/picza_filters.py. Tools:
   cloud_info    - size, ranges and roughness of a point cloud (.ply or Dr.PICZA3 .pij)
   list_filters  - the filters and the region keys filter_cloud understands
   filter_cloud  - run filters, each on a chosen region, and save a new PLY
+  check_faces   - the patches a scan cannot be trusted on, and the scans that would re-take them
+  rescan        - run those scans (moves the scanner) and merge them with the first one
+  merge_clouds  - merge several scans of one object, weighted by how far each point can be trusted
   make_mesh     - polygon mesh from a scan (Dr.PICZA3's ポリゴンメッシュを生成), saved as STL
 
 Run (stdio):  py -3.12 tools/picza_sensei_mcp.py [--com COM9]
@@ -38,6 +41,7 @@ from picza_sensei import (LPX, LATERAL_MM, LPXError, plane_points, plane_scan, p
                           rings_to_points, rotary_scan, write_ply)
 import picza_filters as pf  # noqa: E402
 import picza_mesh as pm  # noqa: E402
+import picza_merge as mg  # noqa: E402
 
 
 
@@ -94,7 +98,10 @@ server = MCPServer(
         "Only one call talks to the scanner at a time. "
         "cloud_info, list_filters and filter_cloud only read and write point-cloud "
         "files (never the scanner) and never overwrite their input. For noisy scans, "
-        "run remove_spikes before any smoothing: smoothing filters keep spikes."
+        "run remove_spikes before any smoothing: smoothing filters keep spikes. "
+        "Glossy objects: check_faces finds the patches where the surface mirrors the laser into the "
+        "receiver and proposes scans in the other mode; rescan runs them (real hardware, and the object "
+        "must not have been moved since the first scan) and merges everything."
     ),
 )
 
@@ -237,6 +244,8 @@ async def plane_scan_faces(width_mm: float = 100.0, height_mm: float = 60.0, x_p
         out = ROOT / "scans" / f"{cap.stem.split('_')[0]}_plane.ply"
         out.parent.mkdir(exist_ok=True)
         write_ply(out, pts)
+        if pts:                                # the faces themselves too: check_faces and merge_clouds need them
+            pf.save_faces(mg.plane_cloud(mg.faces_from_scan(got, px, pz)), out)
         return {"ply": str(out), "points": len(pts), "faces": len(got),
                 "settings": {"width_mm": round(2 * w * LATERAL_MM, 2), "height_mm": h * 0.2,
                              "x_pitch_mm": round(px * LATERAL_MM, 3), "z_pitch_mm": pz * 0.2,
@@ -318,6 +327,112 @@ def filter_cloud(path: str, steps: list[dict], output_name: str | None = None) -
         return {"input": str(p), "output": str(dest), "steps": report, "result": pf.info(out)}
     except (OSError, ValueError, TypeError) as e:
         return {"error": str(e)}
+
+
+def _free(name: str) -> pathlib.Path:
+    """A path in scans/ that does not exist yet."""
+    dest = ROOT / "scans" / pathlib.Path(name).with_suffix(".ply").name
+    k = 2
+    while dest.exists():
+        dest = ROOT / "scans" / f"{pathlib.Path(name).stem}-{k}.ply"
+        k += 1
+    return dest
+
+
+def _plan_report(r: dict) -> dict:
+    return {"source": r["source"], "band_deg": list(r["band_deg"]),
+            "patches": [{"id": i, "area_mm2": round(q["area_mm2"], 1), "facing_deg": round(q["normal_deg"], 1),
+                         "z_mm": [round(z, 1) for z in q["z"]], "center_mm": [round(float(x), 1) for x in q["center"]],
+                         "cells": q["cells"], "missing": q["missing"]} for i, q in enumerate(r["patches"])],
+            "scans": r["scans"]}
+
+
+@server.tool()
+def check_faces(path: str, mode: str = "other", band_min_deg: float = mg.BAND_DEG[0],
+                band_max_deg: float = mg.BAND_DEG[1], evidence: float = 0.25) -> dict:
+    """Find the patches a scan cannot be trusted on and propose scans that would re-take them. Never moves the scanner.
+
+    A patch is suspect where the surface turns band_min_deg..band_max_deg from the laser
+    (there a glossy surface mirrors it into the receiver) and at least the share
+    `evidence` of the points are missing or jumping. mode: "other" (rotary scan -> plane
+    faces, plane scan -> rotary), "plane" or "rotary". Give the scans to rescan as they are.
+    A plane scan needs the .faces.npz saved with it; without it, it is read as a rotary scan.
+    """
+    try:
+        c = pf.load(_cloud_path(path), _negative())
+        return _plan_report(mg.plan(c, (band_min_deg, band_max_deg), evidence, mode))
+    except (OSError, ValueError) as e:
+        return {"error": str(e)}
+
+
+@server.tool()
+def merge_clouds(paths: list[str], align: bool = True, keep_suspect: bool = False,
+                 output_name: str | None = None) -> dict:
+    """Merge scans of one object that was not moved between them, into a new PLY in scans/.
+
+    Each point counts by its trust (angle to the laser, noise around it); suspect
+    points give way to another scan's good ones, and places nobody saw well stay empty
+    unless keep_suspect. align takes up small offsets between the scans (reported).
+    The first rotary scan stays where it is; the others are fitted to it.
+    """
+    try:
+        ps = [_cloud_path(p) for p in paths]
+        out, rep = mg.merge([pf.load(p, _negative()) for p in ps], align=align, keep_suspect=keep_suspect)
+        dest = _free(output_name or f"{ps[0].stem}_merged")
+        pf.save(out, dest)
+        return {"inputs": [str(p) for p in ps], "output": str(dest), **rep}
+    except (OSError, ValueError) as e:
+        return {"error": str(e)}
+
+
+@server.tool()
+async def rescan(path: str, scans: list[dict] | None = None, port: str = DEFAULT_PORT,
+                 ctx: Context | None = None) -> dict:
+    """Run the scans check_faces proposed for `path` and merge them with it. Moves real hardware.
+
+    The object must still stand exactly where it stood for `path`: ask the user first.
+    scans: all or some of check_faces' "scans" (default: plan them now). Every new scan is
+    saved in scans/ on its own, then the merged cloud.
+    """
+    try:
+        p = _cloud_path(path)
+        base = pf.load(p, _negative())
+        todo = scans if scans is not None else mg.plan(base)["scans"]
+        for s in todo:
+            mg.scan_units(s)
+    except (OSError, ValueError, KeyError) as e:
+        return {"error": f"{type(e).__name__}: {e}"}
+    if not todo:
+        return {"message": "nothing to re-scan: no suspect patches"}
+    if not _busy.acquire(blocking=False):
+        return {"error": "the scanner is busy with another call"}
+    lines: list[str] = []
+
+    def work():
+        lpx, log, cap = _open(port, "rescan")
+        got, files = [], []
+        try:
+            for i, s in enumerate(todo):
+                lines.append(f"scan {i + 1}/{len(todo)}: {s['mode']}")
+                c = mg.run_scan(lpx, s, lines.append, negative=_negative())
+                if c is not None:
+                    dest = _free(f"{cap.stem.split('_')[0]}_rescan{i + 1}")
+                    pf.save(c, dest); got.append(c); files.append(str(dest))
+        finally:
+            lpx.close(); log.close()
+        if not got:
+            return {"error": "the re-scans saw nothing", "log": str(cap)}
+        out, rep = mg.merge([base] + got)
+        dest = _free(f"{p.stem}_merged")
+        pf.save(out, dest)
+        return {"rescans": files, "output": str(dest), **rep, "log": str(cap)}
+
+    try:
+        return await _run_scan(work, lines, ctx)
+    except (LPXError, OSError, ValueError) as e:
+        return {"error": str(e), "messages": lines[-5:]}
+    finally:
+        _busy.release()
 
 
 @server.tool()

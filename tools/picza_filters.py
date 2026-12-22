@@ -36,6 +36,10 @@ from scipy.signal import savgol_filter
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from picza_sensei import write_ply  # noqa: E402
 
+# Laser-to-normal angles (deg, the sign of incidence()) at which a glossy surface
+# mirrors the laser into the receiver. See docs/protocol_notes.md.
+BAND_DEG = (1.5, 6.5)
+
 
 @dataclass
 class Cloud:
@@ -43,6 +47,8 @@ class Cloud:
     dz: float            # mm between rows
     step: float          # degrees between columns
     name: str = ""
+    faces: list | None = None    # a plane scan's own faces (picza_merge.Face); G is then only for display.
+                                 # Any edit makes a new Cloud without them: they are the untouched measurement.
 
     @property
     def points(self) -> int:
@@ -179,15 +185,35 @@ def from_rings(rings, pitch_a: int, pitch_z: int, negative: bool = False, name: 
     return Cloud(G, pitch_z * 0.2, pitch_a * 0.2, name)
 
 
+def faces_file(path) -> pathlib.Path:
+    """Where a plane scan's faces are kept: next to its PLY, which only holds the points."""
+    return pathlib.Path(path).with_suffix(".faces.npz")
+
+
 def load(path, negative: bool = False) -> Cloud:
-    return to_grid(read_points(path), pathlib.Path(path).stem, negative)
+    c = to_grid(read_points(path), pathlib.Path(path).stem, negative)
+    if faces_file(path).exists():
+        from picza_merge import Face
+        with np.load(faces_file(path)) as z:
+            c.faces = [Face(z[f"D{k}"], *map(float, m)) for k, m in enumerate(z["meta"])]
+    return c
 
 
 def save(cloud: Cloud, path) -> pathlib.Path:
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     write_ply(path, cloud.xyz().tolist())
+    save_faces(cloud, path)
     return path
+
+
+def save_faces(cloud: Cloud, path) -> None:
+    """The faces that go with a PLY (load reads them back); removes a stale file if there are none."""
+    if cloud.faces:
+        np.savez_compressed(faces_file(path), meta=np.array([(f.angle, f.dx, f.dz) for f in cloud.faces]),
+                            **{f"D{k}": f.D for k, f in enumerate(cloud.faces)})
+    else:
+        faces_file(path).unlink(missing_ok=True)      # of an older scan saved under this name
 
 
 # ---------------------------------------------------------------- regions
@@ -359,7 +385,7 @@ def _ring_reference(c: Cloud, size_mm: float) -> np.ndarray:
 
 
 @_by_side
-def specular_deviation(c: Cloud, band_min_deg: float = 0.0, band_max_deg: float = 10.0,
+def specular_deviation(c: Cloud, band_min_deg: float = BAND_DEG[0], band_max_deg: float = BAND_DEG[1],
                        size_mm: float = 4.0, normal_mm: float = 3.0) -> np.ndarray:
     """|radius - curve-following reference| (mm) where the surface faces the
     mirror angle (band_min_deg..band_max_deg); NaN elsewhere."""
@@ -370,14 +396,14 @@ def specular_deviation(c: Cloud, band_min_deg: float = 0.0, band_max_deg: float 
 
 
 @_by_side
-def f_remove_specular(c: Cloud, m, band_min_deg: float = 0.0, band_max_deg: float = 10.0,
+def f_remove_specular(c: Cloud, m, band_min_deg: float = BAND_DEG[0], band_max_deg: float = BAND_DEG[1],
                       threshold_mm: float = 0.3, size_mm: float = 4.0, normal_mm: float = 3.0,
                       max_mm: float | None = None):
     """Drop points that sit where a glossy surface mirrors the laser into the camera.
 
-    On the LPX-250 (charger test, 2026-12-16) the spikes on glossy faces come only
-    when the face turns +2..+6 deg from the laser: the face then bisects laser
-    and camera. Inside that band a point is dropped if it is more than
+    On the LPX-250 the spikes on glossy faces come when the face turns +2..+6.5 deg
+    from the laser, worst at +4 (charger, 2026-12-22, docs/protocol_notes.md): the face
+    then bisects laser and camera. Inside that band a point is dropped if it is more than
     threshold_mm off the median of a window size_mm wide along the ring (wide,
     because a mirror streak runs the full height and is several columns wide);
     outside the band nothing is touched.
@@ -399,7 +425,7 @@ def f_remove_specular(c: Cloud, m, band_min_deg: float = 0.0, band_max_deg: floa
 # filter name -> (deviation function, the params it takes) for showing the distribution
 DEVIATION = {
     "remove_spikes": (lambda c, size_mm=1.0, **_: spike_deviation(c, size_mm), ("size_mm",)),
-    "remove_specular": (lambda c, band_min_deg=0.0, band_max_deg=10.0, size_mm=4.0, normal_mm=3.0, **_:
+    "remove_specular": (lambda c, band_min_deg=BAND_DEG[0], band_max_deg=BAND_DEG[1], size_mm=4.0, normal_mm=3.0, **_:
                         specular_deviation(c, band_min_deg, band_max_deg, size_mm, normal_mm),
                         ("band_min_deg", "band_max_deg", "size_mm", "normal_mm")),
 }
@@ -461,6 +487,14 @@ def f_fill_holes(c: Cloud, m, max_gap_mm: float = 1.0):
     return np.where(fill, sm, c.G)
 
 
+def f_remove_bad_faces(c: Cloud, m, band_min_deg: float = BAND_DEG[0], band_max_deg: float = BAND_DEG[1],
+                       evidence: float = 0.25):
+    """Drop the patches the scanner could not see properly (picza_merge.assess)."""
+    from picza_merge import suspect_mask
+    G = c.G.copy(); G[m & suspect_mask(c, (band_min_deg, band_max_deg), evidence)] = np.nan
+    return G
+
+
 def f_delete(c: Cloud, m):
     G = c.G.copy(); G[m] = np.nan
     return G
@@ -468,7 +502,8 @@ def f_delete(c: Cloud, m):
 
 FILTERS = {
     "remove_spikes": (f_remove_spikes, "Drop points farther than threshold_mm from the median of their size_mm neighbourhood (spikes, grazing-angle streaks). A point is dropped only up to max_mm if given (keep huge outliers, or pick a band of sharpness). Params: threshold_mm=0.5, size_mm=1.0, max_mm=none"),
-    "remove_specular": (f_remove_specular, "Drop mirror-reflection spikes on glossy surfaces: only where the surface turns band_min_deg..band_max_deg from the laser (the LPX-250 shows them at +2..+6 deg), a point more than threshold_mm off the median along the ring is dropped. Only acts inside that band, so real detail elsewhere is left alone; on flat faces it is not better than remove_spikes (charger test 2026-12-16). Params: band_min_deg=0, band_max_deg=10, threshold_mm=0.3, size_mm=4.0, normal_mm=3.0, max_mm=none"),
+    "remove_specular": (f_remove_specular, "Drop mirror-reflection spikes on glossy surfaces: only where the surface turns band_min_deg..band_max_deg from the laser (measured on a glossy charger: +2..+6.5 deg, worst at +4), a point more than threshold_mm off the median along the ring is dropped. Only acts inside that band, so real detail elsewhere is left alone; on flat faces it is not better than remove_spikes (charger test 2026-12-16). Params: band_min_deg=1.5, band_max_deg=6.5, threshold_mm=0.3, size_mm=4.0, normal_mm=3.0, max_mm=none"),
+    "remove_bad_faces": (f_remove_bad_faces, "Drop whole patches the scanner could not see properly: the surface turns band_min_deg..band_max_deg from the laser AND at least the share `evidence` of the cells there are missing or jumping. Unlike remove_specular it takes the good-looking points among them too, so follow it with a re-scan (plan_rescans) and merge_clouds. Params: band_min_deg, band_max_deg (default: the measured band), evidence=0.25"),
     "median": (f_median, "Replace each point by the median of a size_mm square around it (at least 3 x 3 cells). Params: size_mm=0.6"),
     "gaussian": (f_gaussian, "Gaussian smoothing over the surface (NaN-aware). Rounds edges too. Params: sigma_mm=0.5"),
     "bilateral": (f_bilateral, "Edge-preserving smoothing: like gaussian, but neighbours whose radius differs by much more than range_mm barely count, so steps and engraved lines survive. Params: sigma_mm=0.6, range_mm=auto (2.5 x the roughness in the region)"),

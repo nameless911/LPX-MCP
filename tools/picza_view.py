@@ -193,7 +193,8 @@ class View3D(gl.GLViewWidget):
     def clear_live(self):
         if self._live:
             for it in self._live:
-                self.removeItem(it)
+                if it in self.items:           # set_scene empties the scene, these included
+                    self.removeItem(it)
         self._live = None
         self.update()
 
@@ -218,7 +219,8 @@ class View3D(gl.GLViewWidget):
     def clear_preview(self):
         if self.preview:
             for it in self.preview["items"]:
-                self.removeItem(it)
+                if it in self.items:           # set_scene empties the scene, these included
+                    self.removeItem(it)
         self.preview = None
         self.pulse_timer.stop()
         self.update()
