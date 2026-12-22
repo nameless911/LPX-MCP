@@ -163,7 +163,7 @@ async def scan(height_mm: float = 126.4, angle_pitch_deg: float = 1.0,
             pts = rings_to_points(rings, pa, pz, _negative())
             out = ROOT / "scans" / f"{cap.stem.split('_')[0]}_rotary.ply"
             out.parent.mkdir(exist_ok=True)
-            write_ply(out, pts)
+            pf.save(pf.from_rings(rings, pa, pz, _negative()), out)     # with every point's laser direction
             return {"ply": str(out), "points": len(pts), "rings": len(rings),
                     "settings": {"height_mm": h * 0.2, "angle_pitch_deg": pa * 0.2,
                                  "z_pitch_mm": pz * 0.2},
@@ -243,9 +243,10 @@ async def plane_scan_faces(width_mm: float = 100.0, height_mm: float = 60.0, x_p
             pts += plane_points(a, rows, px, pz)
         out = ROOT / "scans" / f"{cap.stem.split('_')[0]}_plane.ply"
         out.parent.mkdir(exist_ok=True)
-        write_ply(out, pts)
-        if pts:                                # the faces themselves too: check_faces and merge_clouds need them
-            pf.save_faces(mg.plane_cloud(mg.faces_from_scan(got, px, pz)), out)
+        if pts:                                # with laser directions, and the faces for check_faces and merge_clouds
+            pf.save(mg.plane_cloud(mg.faces_from_scan(got, px, pz)), out)
+        else:
+            write_ply(out, pts)
         return {"ply": str(out), "points": len(pts), "faces": len(got),
                 "settings": {"width_mm": round(2 * w * LATERAL_MM, 2), "height_mm": h * 0.2,
                              "x_pitch_mm": round(px * LATERAL_MM, 3), "z_pitch_mm": pz * 0.2,

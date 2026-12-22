@@ -49,6 +49,8 @@ class Cloud:
     name: str = ""
     faces: list | None = None    # a plane scan's own faces (picza_merge.Face); G is then only for display.
                                  # Any edit makes a new Cloud without them: they are the untouched measurement.
+    own_angle: bool = False      # every column really is the laser angle its points were seen from
+                                 # (a rotary scan, filtered or not; never a merge or a plane scan's G)
 
     @property
     def points(self) -> int:
@@ -69,10 +71,16 @@ class Cloud:
 
 
 # ---------------------------------------------------------------- reading / writing
-def read_ply(path) -> np.ndarray:
+def read_ply(path, with_kind: bool = False):
+    """Points as x y z. with_kind: (points, kind), with the columns vx vy vz too if the file has them."""
+    kind, props = "", []
     with open(path) as f:
         n = 0
         for line in f:
+            if line.startswith("comment picza "):
+                kind = line.split()[2]
+            if line.startswith("property"):
+                props.append(line.split()[-1])
             if line.startswith("element vertex"):
                 n = int(line.split()[2])
             if line.strip() == "end_header":
@@ -84,8 +92,11 @@ def read_ply(path) -> np.ndarray:
             part = np.loadtxt(f, max_rows=min(left, 20000), ndmin=2)
             if not len(part):
                 break
-            parts.append(part[:, :3]); left -= len(part)
-        return np.concatenate(parts) if parts else np.zeros((0, 3))
+            parts.append(part); left -= len(part)
+    P = np.concatenate(parts) if parts else np.zeros((0, max(3, len(props))))
+    if not with_kind:
+        return P[:, :3]
+    return P[:, :6 if props[:6] == ["x", "y", "z", "vx", "vy", "vz"] else 3], kind
 
 
 def read_pij_scans(path) -> list[np.ndarray]:
@@ -171,6 +182,21 @@ def to_grid(P, name: str = "", negative: bool = False) -> Cloud:
     return Cloud(G, dz, step, name)
 
 
+def to_grid_by_laser(P, V, name: str = "") -> Cloud:
+    """Like to_grid for a rotary scan whose file says where the laser was: nothing to guess,
+    points from across the axis go back to their own cell as negative radii."""
+    zs = np.unique(np.round(P[:, 2], 3))
+    dz = float(np.median(np.diff(zs))) if len(zs) > 1 else 1.0
+    a = np.round(np.degrees(np.arctan2(V[:, 1], V[:, 0])) % 360 / 0.2).astype(int) % 1800
+    used = np.unique(a)
+    k = int(np.gcd.reduce(np.append(used - used[0], 1800))) if len(used) > 1 else 5
+    k = int(np.gcd(k, used[0])) or k
+    zi = np.round(P[:, 2] / dz).astype(int)
+    G = np.full((zi.max() + 1, 1800 // k), np.nan)
+    G[zi, a // k] = (P[:, :2] * V[:, :2]).sum(1)
+    return Cloud(G, dz, k * 0.2, name, own_angle=True)
+
+
 def from_rings(rings, pitch_a: int, pitch_z: int, negative: bool = False, name: str = "") -> Cloud:
     """The grid straight from the scanner's rings: each value stays in the cell of the
     laser angle it was measured at, so a negative radius never meets another point."""
@@ -182,7 +208,7 @@ def from_rings(rings, pitch_a: int, pitch_z: int, negative: bool = False, name: 
             r = radius(v, negative)
             if r is not None:
                 G[i, (round(start / pitch_a) + k) % na] = r
-    return Cloud(G, pitch_z * 0.2, pitch_a * 0.2, name)
+    return Cloud(G, pitch_z * 0.2, pitch_a * 0.2, name, own_angle=True)
 
 
 def faces_file(path) -> pathlib.Path:
@@ -191,7 +217,12 @@ def faces_file(path) -> pathlib.Path:
 
 
 def load(path, negative: bool = False) -> Cloud:
-    c = to_grid(read_points(path), pathlib.Path(path).stem, negative)
+    name = pathlib.Path(path).stem
+    P, kind = (read_pij(path), "") if str(path).lower().endswith(".pij") else read_ply(path, True)
+    if kind == "rotary" and P.shape[1] == 6 and len(P):
+        c = to_grid_by_laser(P[:, :3], P[:, 3:], name)
+    else:
+        c = to_grid(P[:, :3], name, negative)
     if faces_file(path).exists():
         from picza_merge import Face
         with np.load(faces_file(path)) as z:
@@ -202,7 +233,12 @@ def load(path, negative: bool = False) -> Cloud:
 def save(cloud: Cloud, path) -> pathlib.Path:
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    write_ply(path, cloud.xyz().tolist())
+    if cloud.faces or cloud.own_angle:         # as measured: every point with the direction it was seen from
+        from picza_merge import seen_from
+        P, V = seen_from(cloud)
+        write_ply(path, P.tolist(), V.tolist(), "plane" if cloud.faces else "rotary")
+    else:
+        write_ply(path, cloud.xyz().tolist())
     save_faces(cloud, path)
     return path
 
@@ -538,7 +574,7 @@ def apply(cloud: Cloud, steps: list[dict]) -> tuple[Cloud, list[dict]]:
             "roughness_mm_after": None if (ra := roughness(after, m)) is None else round(ra, 4),
         })
         G = new
-    return Cloud(G, cloud.dz, cloud.step, cloud.name), report
+    return Cloud(G, cloud.dz, cloud.step, cloud.name, own_angle=cloud.own_angle), report
 
 
 def info(cloud: Cloud) -> dict:

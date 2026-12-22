@@ -475,11 +475,19 @@ def rings_to_points(rings, pitch_a: int, pitch_z: int, negative: bool = False):
     return pts
 
 
-def write_ply(path: pathlib.Path, pts) -> None:
+def write_ply(path: pathlib.Path, pts, towards=None, kind: str = "") -> None:
+    """towards: per point, the unit vector from it to the laser that saw it (vx vy vz in the file).
+    kind: "rotary" or "plane", kept as a comment so that a reader knows how it was scanned."""
     with open(path, "w") as f:
-        f.write("ply\nformat ascii 1.0\n"
+        f.write("ply\nformat ascii 1.0\n" + (f"comment picza {kind}\n" if kind else "") +
                 f"element vertex {len(pts)}\nproperty float x\nproperty float y\n"
-                "property float z\nend_header\n")
+                "property float z\n" +
+                ("" if towards is None else "property float vx\nproperty float vy\nproperty float vz\n") +
+                "end_header\n")
+        if towards is not None:
+            for (x, y, z), (a, b, c) in zip(pts, towards):
+                f.write(f"{x:.3f} {y:.3f} {z:.3f} {a:.5f} {b:.5f} {c:.5f}\n")
+            return
         for x, y, z in pts:
             f.write(f"{x:.3f} {y:.3f} {z:.3f}\n")
 

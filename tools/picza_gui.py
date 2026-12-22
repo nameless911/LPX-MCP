@@ -969,7 +969,7 @@ class Main(QMainWindow):
             pts = rings_to_points(rings, pa, pz, neg)
             out = ROOT / "scans" / f"{stamp}_rotary.ply"
             out.parent.mkdir(exist_ok=True)
-            write_ply(out, pts)
+            pf.save(pf.from_rings(rings, pa, pz, neg), out)      # with the laser direction of every point
             return {"kind": "scan", "ply": out, "pts": pts, "rings": len(rings), "stamp": stamp,
                     "cond": f"回転スキャン：高さ 0〜{h * 0.2:.1f} mm、角度 {pa * 0.2:g}°・高さ {pz * 0.2:g} mm ごと",
                     "stopped": self.stop_flag.is_set(), "log": cap,
@@ -1022,10 +1022,11 @@ class Main(QMainWindow):
                 pts += plane_points(a, rows, px, pz)
             out = ROOT / "scans" / f"{stamp}_plane.ply"
             out.parent.mkdir(exist_ok=True)
-            write_ply(out, pts)
             cloud = mg.plane_cloud(mg.faces_from_scan(faces, px, pz)) if pts else None
             if cloud is not None:
-                pf.save_faces(cloud, out)      # the faces as measured, next to the PLY
+                pf.save(cloud, out)            # points with their laser direction; the faces next to the PLY
+            else:
+                write_ply(out, pts)
             return {"kind": "scan", "ply": out, "pts": pts, "rings": sum(len(r) for _, _, r in faces),
                     "unit": "行", "stamp": stamp,
                     "cond": (f"平面スキャン：{len(faces)} 面、幅 {2 * w * 25.4 / 160:.0f} mm、高さ 0〜{h * 0.2:.1f} mm、"

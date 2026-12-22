@@ -111,6 +111,25 @@ def _xyz(v: View) -> np.ndarray:
     return np.stack([v.D * c - v.u * s, v.D * s + v.u * c, z], -1)
 
 
+def seen_from(c: pf.Cloud) -> tuple[np.ndarray, np.ndarray]:
+    """Every measured point, and for each the unit vector from it towards the laser that saw it.
+
+    Only for a scan as measured: in a merge a point comes from several directions.
+    """
+    P, V = [], []
+    if c.faces:
+        for v in views(c):
+            ok = np.isfinite(v.D)
+            a = np.radians(np.broadcast_to(v.laser[None, :], v.D.shape)[ok])
+            P.append(_xyz(v)[ok]); V.append(np.column_stack([np.cos(a), np.sin(a), np.zeros(len(a))]))
+    elif c.own_angle:
+        a = np.radians(np.broadcast_to(np.arange(c.G.shape[1])[None, :] * c.step, c.G.shape)[np.isfinite(c.G)])
+        P.append(c.xyz()); V.append(np.column_stack([np.cos(a), np.sin(a), np.zeros(len(a))]))
+    else:
+        raise ValueError("this cloud does not know where its points were seen from")
+    return np.concatenate(P), np.concatenate(V)
+
+
 def _pad(v: View, A, k):
     """k columns more on each side: round the turn for a rotary scan, else nothing there."""
     if v.rotary:
@@ -391,12 +410,17 @@ def _turn(V, a):
     return np.column_stack([V[:, 0] * c - V[:, 1] * s, V[:, 0] * s + V[:, 1] * c])
 
 
+# A plane scan against a rotary one, as the machine makes them: turn (deg) and shift across the laser (mm).
+PLANE_OFFSET = (-1.35, 0.25)
+
+
 def _align(S: _Samples, T: _Samples, sideways: bool = False, max_mm: float = 3.0, max_deg: float = 4.0) -> dict:
     """Small turn about the axis and shift that lay S on T (point to plane, trusted points only).
 
     sideways (between a rotary and a plane scan) also fits one shift across the laser,
     the same on every face: the two modes disagree by about -1.5 deg and 0.2 mm that way
-    (docs/protocol_notes.md), which no shift of the object can take up.
+    (docs/protocol_notes.md), which no shift of the object can take up. The fit starts from that
+    and is held near it: a flat plate slides along itself without the gap showing it.
     """
     s, t = S.w > 0.5, T.w > 0.5
     if s.sum() < 100 or t.sum() < 100:
@@ -406,6 +430,7 @@ def _align(S: _Samples, T: _Samples, sideways: bool = False, max_mm: float = 3.0
     across = np.column_stack([-np.sin(az), np.cos(az), np.zeros(len(az))])
     A0 = across[s]
     N = np.column_stack([np.cos(np.radians(T.n[t])), np.sin(np.radians(T.n[t]))])
+    NS = np.column_stack([np.cos(np.radians(S.n[s])), np.sin(np.radians(S.n[s]))])
     tree = cKDTree(Q)
 
     def move(p, P, A):
@@ -417,9 +442,11 @@ def _align(S: _Samples, T: _Samples, sideways: bool = False, max_mm: float = 3.0
         M = move(p, P0, A0)
         d, i = tree.query(M, distance_upper_bound=reach)
         ok = np.isfinite(d)
+        ok[ok] = (_turn(NS[ok], p[0]) * N[i[ok]]).sum(1) > 0.7      # not the other side of a thin plate
         return ok, M[ok], i[ok], ((M[ok, :2] - Q[i[ok], :2]) * N[i[ok]]).sum(1)
 
-    p = np.zeros(4)
+    home = np.array([math.radians(PLANE_OFFSET[0]), 0.0, 0.0, PLANE_OFFSET[1]]) if sideways else np.zeros(4)
+    p = home.copy()
     *_, r0 = residual(p, 3.0)
     if len(r0) < 50:
         return {"used": False, "why": "the scans do not overlap"}
@@ -433,7 +460,9 @@ def _align(S: _Samples, T: _Samples, sideways: bool = False, max_mm: float = 3.0
         h = max(0.03, 1.5 * float(np.median(np.abs(r))))
         w = 1 / np.maximum(1, np.abs(r) / h)
         # a round object cannot say how far it turned: the small damping keeps that at 0
-        step = np.linalg.solve(J.T @ (J * w[:, None]) + np.diag([10.0, 1.0, 1.0, 1.0]) * len(r) * 1e-3, -J.T @ (w * r))
+        hold = np.array([400.0, 3.0, 3.0, 3.0] if sideways else [10.0, 1.0, 1.0, 1.0]) * len(r) * (1e-2 if sideways else 1e-3)
+        pull = hold * (p - home) if sideways else 0.0
+        step = np.linalg.solve(J.T @ (J * w[:, None]) + np.diag(hold), -J.T @ (w * r) - pull)
         c, q = math.cos(step[0]), math.sin(step[0])
         p = np.array([p[0] + step[0], c * p[1] - q * p[2] + step[1], q * p[1] + c * p[2] + step[2], p[3] + step[3]])
         if np.abs(step).max() < 1e-6:
