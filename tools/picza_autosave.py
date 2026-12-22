@@ -26,7 +26,7 @@ def snapshot(objs, current) -> dict:
         m = {"name": o.name, "info": o.info, "visible": o.visible}
         if o.cloud is not None:
             arrays[f"G{k}"] = o.cloud.G
-            m["cloud"] = {"dz": o.cloud.dz, "step": o.cloud.step, "name": o.cloud.name}
+            m["cloud"] = {"dz": o.cloud.dz, "step": o.cloud.step, "name": o.cloud.name, "own": o.cloud.own_angle}
             if o.cloud.faces:
                 m["cloud"]["faces"] = [(f.angle, f.dx, f.dz) for f in o.cloud.faces]
                 arrays.update({f"D{k}_{i}": f.D for i, f in enumerate(o.cloud.faces)})
@@ -55,7 +55,7 @@ def read(path: pathlib.Path) -> tuple[list[Obj], int]:
             cloud = mesh = None
             if "cloud" in m:
                 c = m["cloud"]
-                cloud = Cloud(z[f"G{k}"], c["dz"], c["step"], c.get("name", ""))
+                cloud = Cloud(z[f"G{k}"], c["dz"], c["step"], c.get("name", ""), own_angle=c.get("own", False))
                 if c.get("faces"):
                     from picza_merge import Face
                     cloud.faces = [Face(z[f"D{k}_{i}"], *f) for i, f in enumerate(c["faces"])]

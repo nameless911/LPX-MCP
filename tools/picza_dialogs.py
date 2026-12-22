@@ -7,6 +7,8 @@
   MeshDialog       ポリゴン化オプション (隙間, 細部の再現力, ソリッド化)
   AbnormalDialog   不正面を除去 (angle to the scan direction, edge length)
   BadFacesDialog   あかん面 (patches the scanner could not see, what to re-scan)
+  HolesDialog      穴を撮り足す (pick holes or draw a region, see what can show it, scan it)
+  WhyDialog        選んだ理由 (per patch of a solid: every scan's part in it, and why)
   OptionsDialog    オプション (colours, back faces)
   PortDialog       環境設定 (the scanner's serial port)
   CoordWindow      座標値と距離
@@ -15,7 +17,9 @@
 """
 from __future__ import annotations
 
+import html
 import inspect
+import math
 import pathlib
 import sys
 
@@ -35,6 +39,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDial
 from seiton.theme import COLORS  # noqa: E402
 
 import picza_filters as pf  # noqa: E402
+import picza_holes as ph  # noqa: E402
 import picza_merge as mg  # noqa: E402
 import picza_mesh as pm  # noqa: E402
 from picza_sensei import HEADER_WORDS, plane_units  # noqa: E402
@@ -1037,6 +1042,303 @@ def mg_seconds(s):
     u = mg.scan_units(s)
     rows = -(-(u["height"] - u["bottom"]) // u["pz"]) + 1
     return rows * SEC_PER_TURN + 10 if s["mode"] == "rotary" else rows * SEC_PER_PLANE_ROW + SEC_PER_FACE + 5
+
+
+def _where(P) -> str:
+    """A place in words: height and which way from the axis (the 正面 view looks along +Y)."""
+    x, y, z = P
+    side = "軸のそば" if math.hypot(x, y) < 5 else f"{math.degrees(math.atan2(y, x)) % 360:.0f}° の向き"
+    return f"高さ {z:.0f} mm・{side}"
+
+
+class HolesDialog(QDialog):
+    """穴を撮り足す: choose holes of the solid (in the list, by clicking one, or by drawing round a place),
+    and scan just those heights from the angles that can see in."""
+
+    def __init__(self, main):
+        super().__init__(main)
+        self.main, self.src, self.holes, self.plan = main, None, [], None
+        self.setWindowTitle("穴を撮り足す")
+        self.resize(560, 680)
+        lay = QVBoxLayout(self)
+        note = QLabel("撮りたい穴にチェックを入れます。立体の上の穴をクリックしても選べます。"
+                      "穴でなくても、気になる所を「囲んで足す」で指定できます。")
+        note.setWordWrap(True); lay.addWidget(note)
+        row = QHBoxLayout()
+        self.b_draw = QPushButton("囲んで足す"); self.b_draw.setCheckable(True)
+        self.b_draw.toggled.connect(lambda on: self.main.choose_tool("rect" if on else "rotate"))
+        none = QPushButton("全部はずす"); none.clicked.connect(lambda: self.check(lambda k: False))
+        row.addWidget(self.b_draw); row.addWidget(none); row.addStretch(1); lay.addLayout(row)
+        self.list = QListWidget(); lay.addWidget(self.list, 3)
+        self.list.itemChanged.connect(lambda *_: self.timer.start())
+        self.list.currentRowChanged.connect(lambda *_: self.mark())
+        form = QFormLayout()
+        self.most = QSpinBox(); self.most.setRange(1, 6); self.most.setValue(2); self.most.setSuffix(" 方向まで")
+        self.pitch = QDoubleSpinBox(); self.pitch.setRange(0.2, 2.0); self.pitch.setSingleStep(0.2)
+        self.pitch.setDecimals(1); self.pitch.setValue(0.4); self.pitch.setSuffix(" mm ごと")
+        for w in (self.most, self.pitch):
+            w.valueChanged.connect(lambda *_: self.timer.start())
+        form.addRow("撮る向き", self.most); form.addRow("高さ", self.pitch); lay.addLayout(form)
+        lay.addWidget(heading("撮るスキャン（チェックした分だけ撮る）"))
+        self.scans = QListWidget(); lay.addWidget(self.scans, 2)
+        self.scans.itemChanged.connect(lambda *_: self.update_total())
+        self.result = QLabel(""); self.result.setWordWrap(True); lay.addWidget(haze(self.result))
+        btns = QHBoxLayout(); btns.addStretch(1)
+        close = QPushButton("閉じる"); close.clicked.connect(self.close)
+        self.b_go = QPushButton("撮って重ねる"); self.b_go.setProperty("primary", True); self.b_go.clicked.connect(self.go)
+        btns.addWidget(close); btns.addWidget(self.b_go); lay.addLayout(btns)
+        self.timer = QTimer(self); self.timer.setSingleShot(True); self.timer.setInterval(300)
+        self.timer.timeout.connect(self.replan)
+        self.finished.connect(self.leave)
+        main.view3d.clicked.connect(self.view_clicked)
+
+    def leave(self, *_):
+        self.b_draw.setChecked(False)
+        self.main.view3d.clear_preview()
+
+    def refresh(self):
+        self.src = o = self.main.doc.cur
+        found = ph.holes(o.mesh)
+        self.holes, self.areas, self.scene = found[:80], 0, ph._scene(o.mesh)
+        self.more = f"（ほかに小さい穴が {len(found) - 80} か所）" if len(found) > 80 else ""
+        self.fill()
+        self.replan()
+
+    def fill(self, on=()):
+        self.list.blockSignals(True); self.list.clear()
+        for k, h in enumerate(self.holes):
+            it = QListWidgetItem(f"{h.id}　{'囲んだ所' if h.drawn else '穴'}　約 {h.area_mm2:.0f} mm²　{_where(h.center)}")
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable); it.setCheckState(Qt.Checked if k in on else Qt.Unchecked)
+            self.list.addItem(it)
+        self.list.blockSignals(False)
+
+    def picked(self):
+        return [k for k in range(self.list.count()) if self.list.item(k).checkState() == Qt.Checked]
+
+    def check(self, want):
+        self.list.blockSignals(True)
+        for k in range(self.list.count()):
+            self.list.item(k).setCheckState(Qt.Checked if want(k) else Qt.Unchecked)
+        self.list.blockSignals(False)
+        self.replan()
+
+    def stale(self):
+        return self.src is None or self.main.doc.cur is not self.src
+
+    def view_clicked(self, x, y):
+        """A click inside the outline of a hole on screen ticks it, the nearest one first."""
+        if not self.isVisible() or self.stale():
+            return
+        best = None
+        for k, h in enumerate(self.holes):
+            S = self.main.view3d.project(np.vstack([h.center[None], h.points]))
+            if not np.isfinite(S).all():
+                continue
+            d = math.hypot(*(S[0] - (x, y)))
+            if d <= max(12.0, float(np.median(np.hypot(*(S[1:] - S[0]).T)))) and (best is None or d < best[0]):
+                best = (d, k)
+        if best:
+            it = self.list.item(best[1])
+            self.list.setCurrentRow(best[1])
+            it.setCheckState(Qt.Unchecked if it.checkState() == Qt.Checked else Qt.Checked)
+
+    def drawn(self, shape, geom):
+        """A shape drawn in the view: the holes in it, or, where there is none, the surface seen there."""
+        if self.stale():
+            return
+        from picza_view import inside
+        view, m = self.main.view3d, self.src.mesh
+        got = [k for k, h in enumerate(self.holes) if inside(shape, geom, view.project(h.center[None]))[0]]
+        if not got:
+            V, N = np.asarray(m.vertices), np.asarray(m.vertex_normals)
+            eye = view.cameraPosition(); eye = np.array([eye.x(), eye.y(), eye.z()])
+            hit = np.where(inside(shape, geom, view.project(V)))[0]
+            hit = hit[((eye - V[hit]) * N[hit]).sum(1) > 0]
+            hit = hit[ph.in_sight(m, V[hit], eye)] if len(hit) else hit
+            if len(hit) < 10:
+                self.result.setText("そこには面が見えていません。面の上を囲んでください。")
+                return
+            self.holes.insert(0, ph.region(V[hit], N[hit])); self.areas += 1
+            self.holes[0].id = f"A{self.areas}"
+            self.fill({0} | {k + 1 for k in self.picked()}); got = []
+        on = set(self.picked()) | set(got)
+        self.b_draw.setChecked(False)
+        self.check(lambda k: k in on)
+
+    def replan(self):
+        if self.stale():
+            self.scans.clear(); self.b_go.setEnabled(False)
+            self.result.setText("別のデータに替わりました。この窓を開き直してください。")
+            return
+        on = self.picked()
+        self.plan = None
+        if on:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                self.plan = ph.plan_holes(self.src.mesh, [self.holes[k] for k in on], [c for _, c in self.src.parts],
+                                          self.most.value(), self.pitch.value())
+            finally:
+                QApplication.restoreOverrideCursor()
+        self.scans.blockSignals(True); self.scans.clear()
+        for s in self.plan["scans"] if self.plan else []:
+            it = QListWidgetItem(f"{mg.describe(s)}\n　{fmt_time(mg_seconds(s))}　{'、'.join(self.holes[on[i]].id for i in s['patches'])}")
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable); it.setCheckState(Qt.Checked)
+            it.setData(Qt.UserRole, s); self.scans.addItem(it)
+        self.scans.blockSignals(False)
+        self.mark(); self.update_total()
+
+    def mark(self):
+        if self.stale():
+            return
+        on, cur = self.picked(), self.list.currentRow()
+        seen = dict(zip(on, self.plan["seen"])) if self.plan else {}
+        rest = [h.points for k, h in enumerate(self.holes) if k not in on]
+        tip = [cur] if cur in seen else on[:3]
+        groups = [("move", np.concatenate(rest) if rest else np.zeros((0, 3)), []),
+                  ("add", np.concatenate([self.holes[k].points for k in on]) if on else np.zeros((0, 3)),
+                   [(self.holes[k].center, f"{self.holes[k].id}：ここを撮る\n見える見込み {seen[k] * 100:.0f}%") for k in tip if k in seen])]
+        if cur >= 0 and cur not in on:
+            h = self.holes[cur]
+            groups.append(("remove", h.points, [(h.center, f"{h.id}\n約 {h.area_mm2:.0f} mm²")]))
+        order = on + [k for k in range(len(self.holes)) if k not in on]
+        tags = [(self.holes[k].center, None, self.holes[k].id, k in on) for k in order]
+        self.main.view3d.set_preview(groups, f"穴 {len(self.holes)} か所、選んだのは {len(on)} か所{self.more}", tags, self.sight)
+
+    def sight(self, P, eye):
+        """A tag sits in the opening, a little in front of whatever is behind it."""
+        return ph.in_sight(self.src.mesh, P + 2 * (eye - P) / np.linalg.norm(eye - P, axis=1, keepdims=True), eye, self.scene)
+
+    def chosen(self):
+        items = [self.scans.item(i) for i in range(self.scans.count())]
+        return [it.data(Qt.UserRole) for it in items if it.checkState() == Qt.Checked]
+
+    def update_total(self):
+        todo, on = self.chosen(), self.picked()
+        if not on:
+            self.result.setText("撮りたい穴を選んでください。" if self.holes else "穴は見つかりませんでした。気になる所は「囲んで足す」で選べます。")
+        elif not self.plan["scans"]:
+            self.result.setText("台を回しても、ここが見える向きは見つかりませんでした。物の置き方を変えると見えるかもしれません。")
+        else:
+            low = [self.holes[k].id for k, s in zip(on, self.plan["seen"]) if s < 0.3]
+            self.result.setText(f"{len(todo)} 回、{fmt_time(sum(map(mg_seconds, todo)))}。物は動かさないでください。"
+                                + (f"\n{'、'.join(low)} は奥まっていて、あまり見えません。" if low else ""))
+        self.b_go.setEnabled(bool(todo) and not self.main.busy)
+
+    def go(self):
+        if self.stale():
+            return self.replan()
+        if self.main.do_rescan(self.src, self.chosen(), mg.BAND_DEG, 0.25):
+            self.close()
+
+
+# one colour per scan, in this order (the categorical palette, checked for colour blindness)
+SCAN_COLORS = [(37, 125, 224), (244, 114, 48), (0, 184, 148), (242, 166, 0), (238, 127, 172), (0, 138, 23), (106, 76, 226), (236, 70, 71)]
+
+
+class WhyDialog(QDialog):
+    """選んだ理由: which scans competed for each patch of a solid, which one carries it, and why."""
+
+    def __init__(self, main):
+        super().__init__(main)
+        self.main, self.src = main, None
+        self.setWindowTitle("選んだ理由")
+        self.resize(600, 640)
+        lay = QVBoxLayout(self)
+        note = QLabel("立体の上をクリックすると、その辺りの面をどのスキャンから作ったかと、その理由が出ます。"
+                      "1 つだけを選ぶのではなく、信用度で重みをつけて平均しています。")
+        note.setWordWrap(True); lay.addWidget(note)
+        row = QHBoxLayout()
+        self.colors = QCheckBox("主に使ったスキャンで色分け"); self.colors.setChecked(True)
+        self.colors.toggled.connect(lambda *_: self.show_patch())
+        self.ids = QCheckBox("ID"); self.ids.setChecked(True); self.ids.toggled.connect(lambda *_: self.show_patch())
+        self.ids.setToolTip("面の番号を立体の上に書く。重なる番号は、寄ると出てくる")
+        self.only = QComboBox(); self.only.currentIndexChanged.connect(lambda *_: self.fill())
+        row.addWidget(self.colors); row.addWidget(self.ids); row.addStretch(1); row.addWidget(self.only); lay.addLayout(row)
+        self.legend = QLabel(""); self.legend.setWordWrap(True); lay.addWidget(self.legend)
+        self.list = QListWidget(); lay.addWidget(self.list, 2)
+        self.list.currentRowChanged.connect(lambda *_: self.show_patch())
+        self.text = QLabel(""); self.text.setWordWrap(True); self.text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.text.setAlignment(Qt.AlignTop); lay.addWidget(haze(self.text), 3)
+        close = QPushButton("閉じる"); close.clicked.connect(self.close)
+        btns = QHBoxLayout(); btns.addStretch(1); btns.addWidget(close); lay.addLayout(btns)
+        self.finished.connect(lambda *_: self.main.view3d.clear_preview())
+        main.view3d.clicked.connect(self.view_clicked)
+
+    def color(self, k):
+        return SCAN_COLORS[k] if k < len(SCAN_COLORS) else (140, 140, 140)
+
+    def refresh(self):
+        self.src = o = self.main.doc.cur
+        self.scene = ph._scene(o.mesh)
+        used = sorted({p.winner for p in o.why.patches})
+        self.only.blockSignals(True); self.only.clear()
+        self.only.addItem("全部の面", None)
+        for k in used:
+            self.only.addItem(f"S{k + 1}「{o.why.names[k]}」の面だけ", k)
+        self.only.addItem("迷った面だけ（いちばんの重みが 60% 未満）", "close")
+        self.only.blockSignals(False)
+        self.legend.setText("　".join(f"<span style='color:rgb{self.color(k)}'>■</span> S{k + 1} {html.escape(o.why.names[k])}" for k in range(len(o.why.names))))
+        self.fill()
+
+    def fill(self):
+        want = self.only.currentData()
+        self.list.blockSignals(True); self.list.clear()
+        for k, p in enumerate(self.src.why.patches):
+            if want is None or (p.rows[0]["share"] < 0.6 if want == "close" else p.winner == want):
+                it = QListWidgetItem(f"{p.id}　{_where(p.center)}　{p.area_mm2:.0f} mm²　→ {p.rows[0]['id']} {p.rows[0]['name']}（{p.rows[0]['share'] * 100:.0f}%）")
+                it.setData(Qt.UserRole, k); self.list.addItem(it)
+        self.list.blockSignals(False)
+        self.list.setCurrentRow(0 if self.list.count() else -1)
+        self.show_patch()
+
+    def view_clicked(self, x, y):
+        if not self.isVisible() or self.src is None or self.main.doc.cur is not self.src:
+            return
+        P = self.main.pick_surface(self.src.mesh, x, y)
+        if P is None:
+            return
+        w = self.src.why
+        k = int(w.of[int(np.argmin(((w.points - P) ** 2).sum(1)))])
+        if k < 0:
+            return self.text.setText("ここは点が少なすぎて、理由を出せません。")
+        for tries in (0, 1):
+            for i in range(self.list.count()):
+                if self.list.item(i).data(Qt.UserRole) == k:
+                    return self.list.setCurrentRow(i)
+            self.only.setCurrentIndex(0)                 # it was filtered out: show them all
+
+    def show_patch(self):
+        if self.src is None:
+            return
+        w, it = self.src.why, self.list.currentItem()
+        groups = []
+        if self.colors.isChecked():
+            for k in sorted({p.winner for p in w.patches}):
+                groups.append((self.color(k), np.concatenate([p.points for p in w.patches if p.winner == k]), []))
+        if it is None:
+            self.text.setText("当てはまる面はありません。")
+        else:
+            p = w.patches[it.data(Qt.UserRole)]
+            r = p.rows[0]
+            groups.append(("remove", p.points, [(p.center, f"{p.id}：{r['id']}「{r['name']}」\n重み {r['share'] * 100:.0f}%")]))
+            cand = sum(x["n"] >= 5 for x in p.rows)
+            lines = [f"<b>{p.id}</b>　<b>{_where(p.center)}、{p.area_mm2:.0f} mm² の面</b>　候補は {cand} 件あります。"]
+            for x in p.rows:
+                share = f"（重み {x['share'] * 100:.0f}%）" if x["share"] >= 0.005 else ""
+                lines.append(f"<span style='color:rgb{self.color(w.names.index(x['name']))}'>■</span> "
+                             f"<b>{x['id']}「{html.escape(x['name'])}」は{x['verdict']}{share}。</b><br>{html.escape(x['why'])}")
+            self.text.setText("<br><br>".join(lines))
+        self.main.view3d.set_preview(groups, f"{len(w.patches)} 個の面に分けて説明しています", self.tags(),
+                                     lambda P, eye: ph.in_sight(self.src.mesh, P, eye, self.scene))
+
+    def tags(self):
+        """The IDs of the listed faces, the chosen one first."""
+        if not self.ids.isChecked():
+            return []
+        cur = self.list.currentItem(); cur = cur.data(Qt.UserRole) if cur else -1
+        ks = [self.list.item(i).data(Qt.UserRole) for i in range(self.list.count())]
+        P = self.src.why.patches
+        return [(P[k].center, P[k].normal, P[k].id, k == cur) for k in sorted(ks, key=lambda k: k != cur)]
 
 
 class OptionsDialog(QDialog):

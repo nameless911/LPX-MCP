@@ -199,22 +199,30 @@ class View3D(gl.GLViewWidget):
         self.update()
 
     # ------------------------------------------------------------ "ここやで～" marks
-    def set_preview(self, groups, notice):
-        """groups: [(kind, Nx3 points, [(xyz, text), ...] balloons)]; kind remove / move / add / keep."""
+    def set_preview(self, groups, notice, tags=(), in_sight=None):
+        """groups: [(kind, Nx3 points, [(xyz, text), ...] balloons)]; kind remove / move / add / keep,
+        or an (r, g, b) of its own.
+        tags: [(xyz, normal or None, "F12", strong)], short names written on the thing itself, most
+        important first: one that would cover another is left out until there is room (zoom in).
+        in_sight(points, eye) -> mask hides those behind something."""
         self.clear_preview()
         items, balloons = [], []
         for kind, pts, bl in groups:
             if len(pts):
-                r, g, b = (v / 255 for v in self.MARK_COLORS[kind])
+                r, g, b = (v / 255 for v in self._mark(kind))
                 it = gl.GLScatterPlotItem(pos=np.asarray(pts, np.float32), color=(r, g, b, 0.9),
                                           size=4, pxMode=True, glOptions=NO_DEPTH)
                 it.kind = kind
                 self.addItem(it)
                 items.append(it)
             balloons += [(kind, xyz, text) for xyz, text in bl]
-        self.preview = {"items": items, "balloons": balloons, "notice": notice}
+        self.preview = {"items": items, "balloons": balloons, "notice": notice,
+                        "tags": list(tags), "in_sight": in_sight, "seen": None}
         self.pulse_timer.start()
         self.update()
+
+    def _mark(self, kind):
+        return kind if isinstance(kind, tuple) else self.MARK_COLORS[kind]
 
     def clear_preview(self):
         if self.preview:
@@ -228,6 +236,8 @@ class View3D(gl.GLViewWidget):
     def _pulse(self):
         a = 0.55 + 0.45 * math.sin(time.time() * 6)
         for it in self.preview["items"] if self.preview else []:
+            if isinstance(it.kind, tuple):     # a colour of its own is a map, not a mark: it stays still
+                continue
             r, g, b = (v / 255 for v in self.MARK_COLORS[it.kind])
             it.setData(color=(r, g, b, a))
         self.update()
@@ -431,13 +441,14 @@ class View3D(gl.GLViewWidget):
         pulse = 0.5 + 0.5 * math.sin(time.time() * 6)
         f = QFont("Yu Gothic UI", 11, QFont.Bold)
         fm = QFontMetrics(f)
+        self._draw_tags(p)
         p.setFont(f)
         placed = []
         anchors = [(k, self.to_screen(xyz), t) for k, xyz, t in self.preview["balloons"]]
         anchors = [a for a in anchors if a[1] is not None]
         anchors.sort(key=lambda a: a[1].y())
         for kind, a, text in anchors:
-            col = QColor(*self.MARK_COLORS[kind])
+            col = QColor(*self._mark(kind))
             lines = text.split("\n")
             w = max(fm.horizontalAdvance(t) for t in lines) + 24
             h = fm.height() * len(lines) + 14
@@ -465,6 +476,35 @@ class View3D(gl.GLViewWidget):
             bg = QColor(40, 110, 220); bg.setAlphaF(0.92)
             p.setPen(Qt.NoPen); p.setBrush(bg); p.drawRoundedRect(box, 8, 8)
             p.setPen(Qt.white); p.drawText(box, Qt.AlignCenter, text)
+
+
+    def _draw_tags(self, p):
+        tags = self.preview["tags"]
+        if not tags:
+            return
+        c = self.cameraPosition(); eye = np.array([c.x(), c.y(), c.z()])
+        P = np.array([t[0] for t in tags], float)
+        if self.preview["seen"] is None or not np.allclose(self.preview["seen"][0], eye):
+            ok = np.array([n is None or float((eye - q) @ n) > 0 for q, n, *_ in tags])
+            if self.preview["in_sight"] is not None:
+                ok &= self.preview["in_sight"](P, eye)
+            self.preview["seen"] = (eye, ok)
+        S = self.project(P)
+        f = QFont("Consolas", 9, QFont.Bold); fm = QFontMetrics(f)
+        p.setFont(f)
+        placed = []
+        for k, (_, _, text, strong) in enumerate(tags):
+            if not (strong or self.preview["seen"][1][k]) or np.isnan(S[k, 0]):
+                continue
+            w = fm.horizontalAdvance(text) + 8
+            box = QRectF(S[k, 0] - w / 2, S[k, 1] - fm.height() / 2, w, fm.height())
+            if any(box.intersects(b) for b in placed):
+                continue
+            placed.append(box)
+            p.setPen(Qt.NoPen); p.setBrush(QColor(255, 255, 255, 240) if strong else QColor(20, 24, 30, 190))
+            p.drawRoundedRect(box, 3, 3)
+            p.setPen(QColor(20, 24, 30) if strong else Qt.white)
+            p.drawText(box, Qt.AlignCenter, text)
 
 
 def inside(shape: str, geom, S):

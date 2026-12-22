@@ -20,11 +20,21 @@ class Obj:
     mesh: object = None                  # trimesh.Trimesh or None
     visible: bool = True
     info: str = ""                       # スキャン条件 (shown in the scan list)
+    parts: tuple = field(default=(), compare=False)   # of a solid made from several scans: ((name, cloud), ...)
+    why: object = field(default=None, compare=False)  # and what each scan had to do with it (Why)
     uid: int = field(default_factory=lambda: next(_uid))
 
     def changed(self, **kw) -> "Obj":
         """A new object with these fields changed (same uid: it is the same scan)."""
         return replace(self, **kw)
+
+
+@dataclass(frozen=True)
+class Why:
+    patches: list                        # picza_holes.Patch, biggest first
+    points: object                       # the merged points, N x 3
+    of: object                           # each point's patch number, -1 for none
+    names: tuple                         # the scans, in the order the patches count them
 
 
 class Document:

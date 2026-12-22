@@ -656,13 +656,15 @@ def describe(s: dict) -> str:
 
 # ---------------------------------------------------------------- merging without a grid
 def merge_points(clouds: list[pf.Cloud], band=BAND_DEG, evidence: float = 0.25, voxel_mm: float = 0.4,
-                 align: bool = True) -> tuple[np.ndarray, np.ndarray, dict]:
+                 align: bool = True, trace: bool = False) -> tuple[np.ndarray, np.ndarray, dict]:
     """Merge scans into points with normals: (P, N, report). For any shape.
 
     merge() keeps one radius per angle and height, so of a thin plate or a stand behind
     it only one layer survives. Here every point stays where it is: normals point back
     to the laser that saw them, points of low trust that contradict better ones nearby
     are dropped, and the rest are averaged along their normal, by trust, one per voxel.
+    trace: the report also holds every measured point, its weight and whether it was kept
+    (picza_holes.explain turns that into reasons).
     """
     import open3d as o3d
     S = [_samples(c, band, evidence) for c in clouds]
@@ -700,6 +702,8 @@ def merge_points(clouds: list[pf.Cloud], band=BAND_DEG, evidence: float = 0.25, 
     N[q] = np.where(count[:, None] > 0, Nt[j[np.arange(len(q)), first]], L[q])
     alone = (count == 0) & ~A.bad[q] & (A.noisy[q] < 0.5)      # the only view of a steep or small part
     keep[q] = ((count >= 3) & (dist < 0.25)) | alone
+    every = {"P": A.P, "src": src, "w": w, "az": A.az, "inc": _wrap(A.az - A.n), "noisy": A.noisy, "bad": A.bad}
+    idx = np.where(keep)[0]
     P, N, w, src = A.P[keep], N[keep], w[keep], src[keep]
 
     # then everybody against everybody: out goes a point that the weight of its neighbours denies
@@ -715,6 +719,7 @@ def merge_points(clouds: list[pf.Cloud], band=BAND_DEG, evidence: float = 0.25, 
         # its own weight counts among those for it, so a lone good point stays
         fine[a:b] = (g * (off < 0.2)).sum(1) >= 0.5 * g.sum(1)
     P, N, w, src = P[fine], N[fine], w[fine], src[fine]
+    every["kept"] = np.zeros(len(A.P), bool); every["kept"][idx[fine]] = True
 
     # average along the normal over the points facing the same way, then one point per voxel
     tree = cKDTree(P)
@@ -736,7 +741,7 @@ def merge_points(clouds: list[pf.Cloud], band=BAND_DEG, evidence: float = 0.25, 
     M /= np.maximum(np.linalg.norm(M, axis=1, keepdims=True), 1e-9)
     return Q, M, {"points": len(Q), "used": [int((src == k).sum()) for k in range(len(S))],
                   "measured": [len(s.P) for s in S], "suspect_points_in": [int(s.bad.sum()) for s in S],
-                  "alignment": moved}
+                  "alignment": moved, **({"trace": every} if trace else {})}
 
 
 def mesh_points(P: np.ndarray, N: np.ndarray, reach_mm: float = 1.5, depth: int = 10):

@@ -39,12 +39,13 @@ from picza_sensei import (LPX, PREVIEW_PITCH, plane_points, plane_scan, preview_
                           rotary_scan, write_ply)
 import picza_autosave as autosave  # noqa: E402
 import picza_filters as pf  # noqa: E402
+import picza_holes as ph  # noqa: E402
 import picza_icons as icons  # noqa: E402
 import picza_merge as mg  # noqa: E402
 import picza_mesh as pm  # noqa: E402
-from picza_doc import Document, Obj  # noqa: E402
-from picza_dialogs import (AbnormalDialog, BadFacesDialog, CoordWindow, FilterDialog, MeshDialog, OptionsDialog,  # noqa: E402
-                           PortDialog, ScanDialog, plane_estimate, ScanListDock, ask_format, estimate, extra_css,
+from picza_doc import Document, Obj, Why  # noqa: E402
+from picza_dialogs import (AbnormalDialog, BadFacesDialog, CoordWindow, FilterDialog, HolesDialog, MeshDialog, OptionsDialog,  # noqa: E402
+                           PortDialog, ScanDialog, plane_estimate, ScanListDock, ask_format, WhyDialog, estimate, extra_css,
                            fmt_time, load_negative, load_port, load_view_options)
 from picza_monitor import SerialMonitor  # noqa: E402
 from picza_view import View3D, inside  # noqa: E402
@@ -145,6 +146,9 @@ class Main(QMainWindow):
                 None,
                 ("あかん面を調べる…", "レーザーが跳ね返って測れていない面を見つけて、別の撮り方で撮り直す"),
                 ("スキャンを重ねる", "表示しているスキャンを、点ごとの信用度で重みをつけて 1 つにまとめる"),
+                ("重ねて立体にする", "表示しているスキャンを重ねて、裏表のある薄い物もそのままポリゴンメッシュにする"),
+                ("穴を撮り足す…", "立体の穴や気になる所を選んで、そこが見える向きからだけ撮り足す"),
+                ("選んだ理由を見る…", "立体のどの面を、どのスキャンから、なぜ選んで作ったかを見る"),
                 None,
                 ("フィルター…", "トゲ取りやならしを選び、変わる所を「ここやで」で下見してからかける"),
             ]),
@@ -174,7 +178,7 @@ class Main(QMainWindow):
                 ("選んだ点を削除", "選んだ範囲の点（ポリゴンなら面）を消す"),
             ]),
             ("ヘルプ", [("使い方", "画面の読み方を下に出す")]),
-        ], shortcuts={"スキャン…": "F5", "状態を確認": "F6", "中止": "Esc", "フィルター…": "F7", "あかん面を調べる…": "F9", "シリアルモニタ": "F8",
+        ], shortcuts={"スキャン…": "F5", "状態を確認": "F6", "中止": "Esc", "フィルター…": "F7", "あかん面を調べる…": "F9", "穴を撮り足す…": "F10", "選んだ理由を見る…": "F11", "シリアルモニタ": "F8",
                       "やり直し": "Ctrl+Y", "画面フィット": "Home", "平行投影": "T", "選んだ点を削除": "Del",
                       **{f"{n}から": k for n, k, *_ in VIEWS}}, handlers={
             "新規作成": self.new_doc,
@@ -198,6 +202,9 @@ class Main(QMainWindow):
             "不正面を除去…": self.remove_abnormal,
             "あかん面を調べる…": self.open_bad_faces,
             "スキャンを重ねる": self.merge_scans,
+            "重ねて立体にする": self.merge_solid,
+            "穴を撮り足す…": lambda *_: self.open_solid_dialog("holes_dialog", HolesDialog),
+            "選んだ理由を見る…": lambda *_: self.open_solid_dialog("why_dialog", WhyDialog),
             "フィルター…": self.open_filters,
             "上面図": lambda: self.view3d.look_from(90, -90),
             "正面図": lambda: self.view3d.look_from(0, -90),
@@ -722,6 +729,61 @@ class Main(QMainWindow):
         cloud, rep = mg.merge([o.cloud for o in objs], band, evidence, name=name)
         return {"kind": "merge", "from": objs, "cloud": cloud, "rep": rep}
 
+    def merge_solid(self):
+        """The visible scans -> one solid with both sides of thin parts, that remembers what it came from."""
+        if self.busy:
+            return
+        objs = [o for _, o in self.doc.visible() if o.cloud is not None]
+        if not objs:
+            self.statusBar().showMessage("重ねるスキャンを、スキャンリストで表示してください", 8000)
+            return
+        objs.sort(key=lambda o: (bool(o.cloud.faces), o is not self.doc.cur))      # a rotary scan is the reference
+        self._run(lambda: self._solid([(o.name, o.cloud) for o in objs], [o.uid for o in objs], self.bridge.message.emit),
+                  doing="重ねて立体にしています…")
+
+    @staticmethod
+    def _solid(parts, hide=(), say=lambda t: None, band=mg.BAND_DEG, evidence=0.25):
+        names, seen = [], {}
+        for n, _ in parts:                     # the reasons go by name: no two alike
+            seen[n] = seen.get(n, 0) + 1
+            names.append(n if seen[n] == 1 else f"{n} ({seen[n]})")
+        say(f"{len(parts)} 件を重ねています…")
+        Q, M, rep = mg.merge_points([c for _, c in parts], band, evidence, trace=True)
+        say("ポリゴンメッシュを作っています…")
+        mesh = mg.mesh_points(Q, M, depth=9)
+        say("選んだ理由をまとめています…")
+        patches, of = ph.explain(Q, M, rep.pop("trace"), names)
+        parts = tuple(zip(names, (c for _, c in parts)))
+        return {"kind": "solid", "hide": hide, "rep": rep, "obj": Obj(
+            f"立体：{names[0]}" + (f" ＋{len(parts) - 1}" if len(parts) > 1 else ""), mesh=mesh, parts=parts,
+            why=Why(patches, Q, of, tuple(names)), info="重ねたスキャン：" + "、".join(names))}
+
+    def open_solid_dialog(self, attr, cls):
+        o = self.doc.cur
+        if o is None or o.mesh is None or not o.parts:
+            self.statusBar().showMessage("先に、もとのスキャンを表示して「編集 → 重ねて立体にする」。できた立体を選んで開きます", 10000)
+            return
+        for other in ("holes_dialog", "why_dialog"):       # one at a time: both draw marks in the view
+            if other != attr and hasattr(self, other):
+                getattr(self, other).close()
+        if not o.visible:
+            self.doc.set_visible(self.doc.current, True); self.scanlist.refresh()
+        if self.view_kind != "mesh":
+            self.set_kind("mesh")
+        if not hasattr(self, attr):
+            setattr(self, attr, cls(self))
+        d = getattr(self, attr)
+        d.refresh(); d.show(); d.raise_(); d.activateWindow()
+
+    def pick_surface(self, mesh, x, y):
+        """The point of a mesh in front under a pixel, or None."""
+        V, N = np.asarray(mesh.vertices), np.asarray(mesh.vertex_normals)
+        S = self.view3d.project(V)
+        eye = self.view3d.cameraPosition(); eye = np.array([eye.x(), eye.y(), eye.z()])
+        near = np.where(np.hypot(S[:, 0] - x, S[:, 1] - y) < 8)[0]
+        near = near[((eye - V[near]) * N[near]).sum(1) > 0]
+        return V[near[np.argmin(((V[near] - eye) ** 2).sum(1))]] if len(near) else None
+
     # ------------------------------------------------------------ view
     def set_mode(self, mode):
         self.view3d.mode = mode
@@ -773,6 +835,9 @@ class Main(QMainWindow):
 
     # ------------------------------------------------------------ selection
     def on_select(self, shape, geom, additive):
+        if hasattr(self, "holes_dialog") and self.holes_dialog.isVisible():
+            self.holes_dialog.drawn(shape, geom)
+            return
         if not additive:
             self.sel = {}
         for e in self.entries:
@@ -1075,7 +1140,10 @@ class Main(QMainWindow):
                 lpx.close(); log.close()
             if not new:
                 raise RuntimeError("撮り直しでは何も見えませんでした")
-            r = self._merged([src] + new, band, evidence)
+            if src.parts:                      # a solid is made again from all its scans
+                r = self._solid(list(src.parts) + [(o.name, o.cloud) for o in new], [src.uid], msg.emit, band, evidence)
+            else:
+                r = self._merged([src] + new, band, evidence)
             r["new"], r["stopped"] = new, self.stop_flag.is_set()
             return r
         self._run(work, scanning=True, doing="撮り直し中…")
@@ -1182,6 +1250,21 @@ class Main(QMainWindow):
                      + ("（途中で中止した分まで）" if r.get("stopped") else "")
                      + (f"。位置合わせなしで重ねたもの {len(off)} 件（{off[0]}）" if off else ""))
             self.after_edit(f"重ねました：{c.name}")
+        elif r["kind"] == "solid":
+            for o in r.get("new", []):
+                self.doc.add(o, "撮り足し")
+            for i, o in list(enumerate(self.doc.objs)):
+                if o.uid in r["hide"]:
+                    self.doc.set_visible(i, False)
+            first, o = not any(x.visible for x in self.doc.objs), r["obj"]
+            self.doc.add(o, "重ねて立体にする")
+            self.view_kind = "mesh"
+            self.acts["ポリゴンメッシュ"].setChecked(True)
+            off = [a["why"] for a in r["rep"]["alignment"] if not a["used"]]
+            self.log(f"{len(o.parts)} 件を重ねて立体にしました：{len(o.mesh.faces):,} 面"
+                     + ("（途中で中止した分まで）" if r.get("stopped") else "")
+                     + (f"。位置合わせなしで重ねたもの {len(off)} 件（{off[0]}）" if off else ""))
+            self.after_edit("立体ができました。穴を撮り足すのは F10 キー、選んだ理由は F11 キー", keep_view=not first)
         elif r["kind"] == "mesh":
             new = {i: o for i, (o, rep) in r["out"].items()}
             self.doc.replace_many(new, "ポリゴンメッシュを生成")
