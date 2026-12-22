@@ -2,7 +2,7 @@
 """Holes of a merged mesh, the table angles that see into them, and why the merge chose what it chose.
 
   holes(mesh)                      where the surface is open: [Hole], biggest first
-  plan_holes(mesh, holes, clouds)  the few plane faces that show those places best
+  group_holes(mesh, holes, ...)    those holes as a few decisions: one table angle each, with causes
   explain(Q, M, trace, names)      the merged surface in patches, each with every scan's
                                    part in it and the reason, in words (Japanese, for the GUI)
 
@@ -34,6 +34,7 @@ class Hole:
     normal: np.ndarray        # the way the surface around it faces
     area_mm2: float
     drawn: bool = False       # a region the user drew, not a hole found
+    cause: str = ""           # a key of CAUSES
     id: str = ""              # H1, H2... by size; A1... for drawn regions
 
 
@@ -143,12 +144,11 @@ def visibility(mesh, P, normal, angles, band=mg.BAND_DEG) -> np.ndarray:
     return S
 
 
-def plan_holes(mesh, chosen: list[Hole], clouds, most: int = 3, z_pitch: float = 0.4, x_pitch: float = 0.16,
-               good: float = 0.2) -> dict:
-    """Plane faces that show the chosen holes, best first: {"scans", "seen" per hole 0..1}. most: table angles.
+def _looks(mesh, chosen, clouds):
+    """(angles, seeing[angle, point], the points across the holes, whose each is, mm2 each).
 
-    An angle within 8 deg of a plane face already taken over the same heights is passed over:
-    that look has had its chance.
+    An angle within 8 deg of a plane face already taken over the same heights counts for
+    nothing: that look has had its chance.
     """
     A = np.arange(0, 360, 5.0)
     P = np.concatenate([h.inside for h in chosen])
@@ -158,31 +158,150 @@ def plan_holes(mesh, chosen: list[Hole], clouds, most: int = 3, z_pitch: float =
     S = visibility(mesh, P, N, A)
     for c in clouds:
         for f in c.faces or []:
-            rows = np.where(np.isfinite(f.D).any(1))[0]
-            if not len(rows):
-                continue
-            t = math.radians(f.angle); u = -P[:, 0] * math.sin(t) + P[:, 1] * math.cos(t)
-            had = (P[:, 2] >= rows[0] * f.dz) & (P[:, 2] <= rows[-1] * f.dz) & (np.abs(u) <= np.abs(f.u).max())
-            S[np.ix_(np.abs(mg._wrap(A - f.angle)) <= 8, had)] = 0
-    best = np.zeros(len(P)); scans = []
-    for _ in range(most):
-        gain = (np.maximum(S - best, 0) * W).sum(1)
-        k = int(np.argmax(gain))
-        if gain[k] < 0.05 * W.sum() or gain[k] < 0.3:
-            break
-        use = S[k] - best > 0.05
-        t = math.radians(A[k]); order = np.where(use)[0][np.argsort(P[use, 2])]
-        # empty height between two holes is not scanned: time goes with the rows (a face costs about 7 rows)
-        for part in np.split(order, np.where(np.diff(P[order, 2]) > max(8.0, 10 * z_pitch))[0] + 1):
-            Q = P[part]
-            half = float(np.abs(-Q[:, 0] * math.sin(t) + Q[:, 1] * math.cos(t)).max()) + 4.0
-            scans.append({"mode": "plane", "angle_deg": float(A[k]), "width_mm": round(2 * half, 1),
-                          "z_min_mm": round(max(0.0, float(Q[:, 2].min()) - 2), 1),
-                          "z_max_mm": round(float(Q[:, 2].max()) + 2, 1),
-                          "x_pitch_mm": x_pitch, "z_pitch_mm": z_pitch, "patches": sorted({int(i) for i in who[part]})})
-        best = np.maximum(best, S[k])
-    seen = [float((best[who == k] >= good * 0.7).mean()) for k in range(len(chosen))]
-    return {"scans": scans, "seen": seen}
+            S[np.ix_(np.abs(mg._wrap(A - f.angle)) <= 8, _covers(f, P))] = 0
+    return A, S, P, who, W
+
+
+def _covers(f, P) -> np.ndarray:
+    """Which points lie within the rows and the width a plane face scanned."""
+    rows = np.where(np.isfinite(f.D).any(1))[0]
+    if not len(rows):
+        return np.zeros(len(P), bool)
+    t = math.radians(f.angle); u = -P[:, 0] * math.sin(t) + P[:, 1] * math.cos(t)
+    return (P[:, 2] >= rows[0] * f.dz) & (P[:, 2] <= rows[-1] * f.dz) & (np.abs(u) <= np.abs(f.u).max())
+
+
+def _faces_for(angle, P, z_pitch, x_pitch) -> list[dict]:
+    """Plane scans at one angle over the heights of P; empty height between is left out (a face costs about 7 rows)."""
+    if not len(P):
+        return []
+    t = math.radians(angle); P = P[np.argsort(P[:, 2])]; out = []
+    for Q in np.split(P, np.where(np.diff(P[:, 2]) > max(8.0, 10 * z_pitch))[0] + 1):
+        half = float(np.abs(-Q[:, 0] * math.sin(t) + Q[:, 1] * math.cos(t)).max()) + 4.0
+        out.append({"mode": "plane", "angle_deg": float(angle), "width_mm": round(2 * half, 1),
+                    "z_min_mm": round(max(0.0, float(Q[:, 2].min()) - 2), 1),
+                    "z_max_mm": round(float(Q[:, 2].max()) + 2, 1), "x_pitch_mm": x_pitch, "z_pitch_mm": z_pitch})
+    return out
+
+
+@dataclass
+class Group:
+    """Holes that one table angle shows: one decision."""
+    id: str                   # G1, G2...; "" for those no scan would help
+    kind: str                 # "scan", "hidden" (no angle sees them) or "open" (nothing missing there)
+    holes: list               # the Holes
+    angle: float = 0.0
+    seen: float = 0.0         # 0..1, the part of them likely seen from there
+    looks: list = None        # per hole, the points that angle shows
+
+    def scans(self, z_pitch=0.4, x_pitch=0.16, only=None) -> list[dict]:
+        """only: indices of the holes wanted (default all)."""
+        P = [q for k, q in enumerate(self.looks or []) if (only is None or k in only) and len(q)]
+        return _faces_for(self.angle, np.concatenate(P), z_pitch, x_pitch) if P else []
+
+
+def causes(mesh, found: list[Hole], clouds, trace, scene=None) -> list[str]:
+    """Why each hole is there: one of CAUSES, from the measured points and the lines of sight."""
+    if not found:
+        return []
+    scene = scene or _scene(mesh)
+    P = np.concatenate([h.inside for h in found]); who = np.repeat(np.arange(len(found)), [len(h.inside) for h in found])
+    N = np.concatenate([np.repeat(h.normal[None], len(h.inside), 0) for h in found])
+    T, src, az = trace["P"], trace["src"], trace["az"]
+    through = np.zeros(len(P), bool); clear = np.zeros(len(P), bool); square = np.zeros(len(P), bool)
+
+    def look(d, had):
+        """The beams that covered these points: were they free, and how squarely did they come?"""
+        see = had & _clear(scene, P, d)
+        clear[see] = True
+        square[see & (np.abs((N * d).sum(1)) > 0.5)] = True
+    for k, c in enumerate(clouds):
+        S = T[src == k]; a = az[src == k]
+        if not len(S):
+            continue
+        if c.faces:                            # each face: parallel beams
+            near = np.argmin(np.abs(mg._wrap(a[:, None] - np.array([f.angle for f in c.faces]))), 1)
+            for i, f in enumerate(c.faces):
+                Q = S[near == i]
+                if not len(Q):
+                    continue
+                d = _dirs(float(np.median(a[near == i]))); u = np.array([-d[1], d[0], 0])
+                dist, at = cKDTree(np.column_stack([Q @ u, Q[:, 2]])).query(np.column_stack([P @ u, P[:, 2]]))
+                through |= (dist < 0.6) & (((P - Q[at]) @ d) > 1.5)
+                look(d, _covers(f, P))
+        else:                                  # a turning table: beams towards the axis
+            ap = np.degrees(np.arctan2(P[:, 1], P[:, 0]))
+            def key(b, z):
+                b = np.radians(b); return np.column_stack([np.cos(b) * 30, np.sin(b) * 30, z])
+            d = _dirs(ap)
+            dist, at = cKDTree(key(a, S[:, 2])).query(key(ap, P[:, 2]))
+            through |= (dist < 0.8) & (((P - S[at]) * d).sum(1) > 1.5)
+            look(d, (P[:, 2] >= S[:, 2].min()) & (P[:, 2] <= S[:, 2].max()))
+    dist, at = cKDTree(T).query(P)
+    near = dist < 1.0; bad = near & trace["bad"][at]; kept = near & trace["kept"][at]
+    n = np.bincount(who, minlength=len(found)).astype(float)
+    share = {k: np.bincount(who, v, minlength=len(found)) / n for k, v in
+             dict(through=through & ~near, near=near & ~kept, bad=bad & ~kept, clear=clear, square=square).items()}
+    out = []
+    for k in range(len(found)):
+        s = {q: v[k] for q, v in share.items()}
+        out.append("open" if s["through"] > 0.5 else
+                   "mirror" if s["bad"] > 0.2 else "thrown" if s["near"] > 0.4 else
+                   "shadow" if s["clear"] < 0.4 else "slant" if s["square"] < 0.4 else "silent")
+    return out
+
+
+CAUSES = {"open": "もともと開いている", "mirror": "跳ね返りで捨てた", "thrown": "測ったが信用できず捨てた",
+          "shadow": "影になっていた", "slant": "斜めすぎた", "silent": "光は届くのに測れなかった"}
+
+
+def group_drawn(mesh, h: Hole, clouds) -> Group | None:
+    """A drawn region as a group of its own, from the angle that shows it best."""
+    A, S, P, _, _ = _looks(mesh, [h], clouds)
+    k = int(np.argmax(S.sum(1))); see = S[k] > 0.05
+    if S[k].mean() < 0.08:
+        return None
+    return Group(h.id, "scan", [h], float(A[k]), float(see.mean()), [P[see]])
+
+
+def group_holes(mesh, found: list[Hole], clouds, trace, most: int = 3, scene=None) -> list[Group]:
+    """The holes as a few decisions: up to `most` table angles, best first, then what no scan would help.
+
+    Each hole goes to the taken angle that shows it best, and gets its cause.
+    """
+    scene = scene or _scene(mesh)
+    for h, why in zip(found, causes(mesh, found, clouds, trace, scene)):
+        h.cause = why
+    todo = [h for h in found if h.cause != "open"]
+    groups, rest = [], todo
+    if todo:
+        A, S, P, who, W = _looks(mesh, todo, clouds)
+        mean = np.stack([np.bincount(who, s, minlength=len(todo)) for s in S]) / np.bincount(who)
+        size = np.array([h.area_mm2 for h in todo])
+        taken, best = [], np.zeros(len(P))
+        while len(taken) < most:
+            gain = (np.maximum(S - best, 0) * W).sum(1); k = int(np.argmax(gain))
+            if gain[k] < 0.03 * W.sum():
+                break
+            taken.append(k); best = np.maximum(best, S[k])
+        if taken:
+            to = np.argmax(mean[taken], 0); some = mean[taken].max(0) >= 0.08
+            rest = [h for h, ok in zip(todo, some) if not ok]
+            for i, k in enumerate(taken):
+                mine = np.where((to == i) & some)[0]
+                if len(mine):
+                    see = [S[k][who == m] > 0.05 for m in mine]
+                    seen = float(np.sum([v.mean() * size[m] for v, m in zip(see, mine)]) / size[mine].sum())
+                    groups.append(Group("", "scan", [todo[m] for m in mine], float(A[k]), seen,
+                                        [P[who == m][v] for v, m in zip(see, mine)]))
+    groups.sort(key=lambda g: -g.seen * sum(h.area_mm2 for h in g.holes))
+    for i, g in enumerate(groups):
+        g.id = f"G{i + 1}"
+    if rest:
+        groups.append(Group("", "hidden", rest))
+    if len(todo) < len(found):
+        groups.append(Group("", "open", [h for h in found if h.cause == "open"]))
+    return groups
 
 
 # ---------------------------------------------------------------- why this one

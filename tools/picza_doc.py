@@ -35,6 +35,7 @@ class Why:
     points: object                       # the merged points, N x 3
     of: object                           # each point's patch number, -1 for none
     names: tuple                         # the scans, in the order the patches count them
+    trace: dict                          # every measured point and what became of it (merge_points)
 
 
 class Document:

@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDial
                                QDialogButtonBox, QDockWidget, QDoubleSpinBox, QFormLayout, QFrame,
                                QGridLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
                                QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QSlider,
-                               QVBoxLayout, QWidget)
+                               QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from seiton.theme import COLORS  # noqa: E402
 
@@ -1052,43 +1052,38 @@ def _where(P) -> str:
 
 
 class HolesDialog(QDialog):
-    """穴を撮り足す: choose holes of the solid (in the list, by clicking one, or by drawing round a place),
-    and scan just those heights from the angles that can see in."""
+    """穴を撮り足す: the holes as a few groups, one table angle each, to tick and scan. The single
+    holes only show when a group is opened; a place drawn in the view is a group of its own."""
+
+    MIN_MM2 = 10.0
 
     def __init__(self, main):
         super().__init__(main)
-        self.main, self.src, self.holes, self.plan = main, None, [], None
+        self.main, self.src, self.groups, self.drawn_groups = main, None, [], []
         self.setWindowTitle("穴を撮り足す")
-        self.resize(560, 680)
+        self.resize(580, 600)
         lay = QVBoxLayout(self)
-        note = QLabel("撮りたい穴にチェックを入れます。立体の上の穴をクリックしても選べます。"
-                      "穴でなくても、気になる所を「囲んで足す」で指定できます。")
+        note = QLabel("同じ向きの 1 回で撮れる穴をまとめました。撮るグループにチェックを入れます。"
+                      "立体の上の穴をクリックすると、その穴のグループが開きます。")
         note.setWordWrap(True); lay.addWidget(note)
         row = QHBoxLayout()
-        self.b_draw = QPushButton("囲んで足す"); self.b_draw.setCheckable(True)
+        self.b_draw = QPushButton("気になる所を囲む"); self.b_draw.setCheckable(True)
         self.b_draw.toggled.connect(lambda on: self.main.choose_tool("rect" if on else "rotate"))
-        none = QPushButton("全部はずす"); none.clicked.connect(lambda: self.check(lambda k: False))
-        row.addWidget(self.b_draw); row.addWidget(none); row.addStretch(1); lay.addLayout(row)
-        self.list = QListWidget(); lay.addWidget(self.list, 3)
-        self.list.itemChanged.connect(lambda *_: self.timer.start())
-        self.list.currentRowChanged.connect(lambda *_: self.mark())
-        form = QFormLayout()
-        self.most = QSpinBox(); self.most.setRange(1, 6); self.most.setValue(2); self.most.setSuffix(" 方向まで")
+        row.addWidget(self.b_draw); row.addStretch(1)
+        row.addWidget(QLabel("高さ"))
         self.pitch = QDoubleSpinBox(); self.pitch.setRange(0.2, 2.0); self.pitch.setSingleStep(0.2)
         self.pitch.setDecimals(1); self.pitch.setValue(0.4); self.pitch.setSuffix(" mm ごと")
-        for w in (self.most, self.pitch):
-            w.valueChanged.connect(lambda *_: self.timer.start())
-        form.addRow("撮る向き", self.most); form.addRow("高さ", self.pitch); lay.addLayout(form)
-        lay.addWidget(heading("撮るスキャン（チェックした分だけ撮る）"))
-        self.scans = QListWidget(); lay.addWidget(self.scans, 2)
-        self.scans.itemChanged.connect(lambda *_: self.update_total())
-        self.result = QLabel(""); self.result.setWordWrap(True); lay.addWidget(haze(self.result))
+        self.pitch.valueChanged.connect(lambda *_: self.changed())
+        row.addWidget(self.pitch); lay.addLayout(row)
+        self.tree = QTreeWidget(); self.tree.setHeaderHidden(True); lay.addWidget(self.tree, 3)
+        self.tree.itemChanged.connect(lambda *_: self.changed())
+        self.tree.currentItemChanged.connect(lambda *_: self.changed())
+        self.reason = QLabel(""); self.reason.setWordWrap(True); lay.addWidget(haze(self.reason))
+        self.result = QLabel(""); self.result.setWordWrap(True); lay.addWidget(self.result)
         btns = QHBoxLayout(); btns.addStretch(1)
         close = QPushButton("閉じる"); close.clicked.connect(self.close)
         self.b_go = QPushButton("撮って重ねる"); self.b_go.setProperty("primary", True); self.b_go.clicked.connect(self.go)
         btns.addWidget(close); btns.addWidget(self.b_go); lay.addLayout(btns)
-        self.timer = QTimer(self); self.timer.setSingleShot(True); self.timer.setInterval(300)
-        self.timer.timeout.connect(self.replan)
         self.finished.connect(self.leave)
         main.view3d.clicked.connect(self.view_clicked)
 
@@ -1098,135 +1093,172 @@ class HolesDialog(QDialog):
 
     def refresh(self):
         self.src = o = self.main.doc.cur
+        self.scene = ph._scene(o.mesh)
         found = ph.holes(o.mesh)
-        self.holes, self.areas, self.scene = found[:80], 0, ph._scene(o.mesh)
-        self.more = f"（ほかに小さい穴が {len(found) - 80} か所）" if len(found) > 80 else ""
+        self.small = sum(h.area_mm2 < self.MIN_MM2 for h in found)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.groups = ph.group_holes(o.mesh, [h for h in found if h.area_mm2 >= self.MIN_MM2],
+                                         [c for _, c in o.parts], o.why.trace, scene=self.scene)
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.drawn_groups = []
         self.fill()
-        self.replan()
 
-    def fill(self, on=()):
-        self.list.blockSignals(True); self.list.clear()
-        for k, h in enumerate(self.holes):
-            it = QListWidgetItem(f"{h.id}　{'囲んだ所' if h.drawn else '穴'}　約 {h.area_mm2:.0f} mm²　{_where(h.center)}")
-            it.setFlags(it.flags() | Qt.ItemIsUserCheckable); it.setCheckState(Qt.Checked if k in on else Qt.Unchecked)
-            self.list.addItem(it)
-        self.list.blockSignals(False)
+    def fill(self):
+        self.tree.blockSignals(True); self.tree.clear()
+        for g in self.drawn_groups + self.groups:
+            top = QTreeWidgetItem([""]); top.setData(0, Qt.UserRole, g)
+            if g.kind == "scan":
+                top.setFlags(top.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsAutoTristate)
+            self.tree.addTopLevelItem(top)
+            on = Qt.Checked if g in self.drawn_groups or (not self.drawn_groups and g.id == "G1") else Qt.Unchecked
+            for h in g.holes:
+                it = QTreeWidgetItem([f"{h.id}　約 {h.area_mm2:.0f} mm²　{_where(h.center)}"
+                                      + (f"　{ph.CAUSES[h.cause]}" if h.cause and g.kind != "open" else "")])
+                if g.kind == "scan":
+                    it.setFlags(it.flags() | Qt.ItemIsUserCheckable); it.setCheckState(0, on)
+                top.addChild(it)
+        self.tree.setCurrentItem(self.tree.topLevelItem(0))
+        self.tree.blockSignals(False)
+        self.changed()
 
-    def picked(self):
-        return [k for k in range(self.list.count()) if self.list.item(k).checkState() == Qt.Checked]
-
-    def check(self, want):
-        self.list.blockSignals(True)
-        for k in range(self.list.count()):
-            self.list.item(k).setCheckState(Qt.Checked if want(k) else Qt.Unchecked)
-        self.list.blockSignals(False)
-        self.replan()
+    def rows(self):
+        """(item, group, indices of the ticked holes) for every group."""
+        for i in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(i); g = top.data(0, Qt.UserRole)
+            yield top, g, [k for k in range(top.childCount()) if g.kind == "scan" and top.child(k).checkState(0) == Qt.Checked]
 
     def stale(self):
         return self.src is None or self.main.doc.cur is not self.src
 
+    def current(self):
+        """(group, index of the hole chosen in it or None)"""
+        it = self.tree.currentItem()
+        if it is None:
+            return None, None
+        top = it.parent() or it
+        return top.data(0, Qt.UserRole), None if it is top else top.indexOfChild(it)
+
     def view_clicked(self, x, y):
-        """A click inside the outline of a hole on screen ticks it, the nearest one first."""
+        """A click on a hole on screen opens its group."""
         if not self.isVisible() or self.stale():
             return
         best = None
-        for k, h in enumerate(self.holes):
-            S = self.main.view3d.project(np.vstack([h.center[None], h.points]))
-            if not np.isfinite(S).all():
-                continue
-            d = math.hypot(*(S[0] - (x, y)))
-            if d <= max(12.0, float(np.median(np.hypot(*(S[1:] - S[0]).T)))) and (best is None or d < best[0]):
-                best = (d, k)
+        for top, g, _ in self.rows():
+            for k, h in enumerate(g.holes):
+                S = self.main.view3d.project(np.vstack([h.center[None], h.points]))
+                if not np.isfinite(S).all():
+                    continue
+                d = math.hypot(*(S[0] - (x, y)))
+                if d <= max(12.0, float(np.median(np.hypot(*(S[1:] - S[0]).T)))) and (best is None or d < best[0]):
+                    best = (d, top, k)
         if best:
-            it = self.list.item(best[1])
-            self.list.setCurrentRow(best[1])
-            it.setCheckState(Qt.Unchecked if it.checkState() == Qt.Checked else Qt.Checked)
+            best[1].setExpanded(True)
+            self.tree.setCurrentItem(best[1].child(best[2]))
 
     def drawn(self, shape, geom):
-        """A shape drawn in the view: the holes in it, or, where there is none, the surface seen there."""
+        """A shape drawn in the view: the surface seen there becomes a group, scanned from its best angle."""
         if self.stale():
             return
         from picza_view import inside
         view, m = self.main.view3d, self.src.mesh
-        got = [k for k, h in enumerate(self.holes) if inside(shape, geom, view.project(h.center[None]))[0]]
-        if not got:
-            V, N = np.asarray(m.vertices), np.asarray(m.vertex_normals)
-            eye = view.cameraPosition(); eye = np.array([eye.x(), eye.y(), eye.z()])
-            hit = np.where(inside(shape, geom, view.project(V)))[0]
-            hit = hit[((eye - V[hit]) * N[hit]).sum(1) > 0]
-            hit = hit[ph.in_sight(m, V[hit], eye)] if len(hit) else hit
-            if len(hit) < 10:
-                self.result.setText("そこには面が見えていません。面の上を囲んでください。")
-                return
-            self.holes.insert(0, ph.region(V[hit], N[hit])); self.areas += 1
-            self.holes[0].id = f"A{self.areas}"
-            self.fill({0} | {k + 1 for k in self.picked()}); got = []
-        on = set(self.picked()) | set(got)
+        V, N = np.asarray(m.vertices), np.asarray(m.vertex_normals)
+        eye = view.cameraPosition(); eye = np.array([eye.x(), eye.y(), eye.z()])
+        hit = np.where(inside(shape, geom, view.project(V)))[0]
+        hit = hit[((eye - V[hit]) * N[hit]).sum(1) > 0]
+        hit = hit[ph.in_sight(m, V[hit], eye, self.scene)] if len(hit) else hit
+        if len(hit) < 10:
+            self.result.setText("そこには面が見えていません。面の上を囲んでください。")
+            return
+        h = ph.region(V[hit], N[hit]); h.id = f"A{len(self.drawn_groups) + 1}"
+        g = ph.group_drawn(m, h, [c for _, c in self.src.parts])
         self.b_draw.setChecked(False)
-        self.check(lambda k: k in on)
+        if g is None:
+            self.result.setText("台を回しても、そこが見える向きは見つかりませんでした。物の置き方を変えると見えるかもしれません。")
+            return
+        self.drawn_groups.insert(0, g)
+        self.fill()
 
-    def replan(self):
+    def scans(self, g, only):
+        return g.scans(self.pitch.value(), only=set(only)) if g.kind == "scan" else []
+
+    def changed(self):
         if self.stale():
-            self.scans.clear(); self.b_go.setEnabled(False)
+            self.b_go.setEnabled(False)
             self.result.setText("別のデータに替わりました。この窓を開き直してください。")
             return
-        on = self.picked()
-        self.plan = None
-        if on:
-            QApplication.setOverrideCursor(Qt.WaitCursor)
-            try:
-                self.plan = ph.plan_holes(self.src.mesh, [self.holes[k] for k in on], [c for _, c in self.src.parts],
-                                          self.most.value(), self.pitch.value())
-            finally:
-                QApplication.restoreOverrideCursor()
-        self.scans.blockSignals(True); self.scans.clear()
-        for s in self.plan["scans"] if self.plan else []:
-            it = QListWidgetItem(f"{mg.describe(s)}\n　{fmt_time(mg_seconds(s))}　{'、'.join(self.holes[on[i]].id for i in s['patches'])}")
-            it.setFlags(it.flags() | Qt.ItemIsUserCheckable); it.setCheckState(Qt.Checked)
-            it.setData(Qt.UserRole, s); self.scans.addItem(it)
-        self.scans.blockSignals(False)
-        self.mark(); self.update_total()
+        self.tree.blockSignals(True)
+        for top, g, on in self.rows():
+            n = len(g.holes)
+            if g.kind == "scan":
+                t = sum(map(mg_seconds, self.scans(g, on or range(n))))
+                what = "囲んだ所" if g.holes[0].drawn else f"穴 {n} か所"
+                top.setText(0, f"{g.id}　台 {g.angle:.0f}° から　{what}　{fmt_time(t)}")
+            else:
+                top.setText(0, f"撮っても埋まらない　{n} か所（どの向きからも見えない）" if g.kind == "hidden"
+                            else f"もともと開いている　{n} か所（光が通り抜けた）")
+        self.tree.blockSignals(False)
+        self.explain(); self.mark(); self.update_total()
+
+    def explain(self):
+        """What the current group is about: 「＊＊は＊＊します。＊＊だからです。」"""
+        g, _ = self.current()
+        if g is None:
+            return self.reason.setText("穴は見つかりませんでした。気になる所は、囲んで指定できます。")
+        n = len(g.holes)
+        if g.kind == "hidden":
+            return self.reason.setText(f"この {n} か所は撮りません。台をどう回しても、手前の形に隠れるからです。"
+                                       "物を寝かせるなど、置き方を変えると撮れるかもしれません。")
+        if g.kind == "open":
+            return self.reason.setText(f"この {n} か所は撮りません。光が通り抜けて、奥の面が測れているからです。")
+        if g.holes[0].drawn:
+            return self.reason.setText(f"{g.id} は台 {g.angle:.0f}° から撮ります。囲んだ所の {g.seen * 100:.0f}% が見える見込みだからです。")
+        count = {}
+        for h in g.holes:
+            count[h.cause] = count.get(h.cause, 0) + 1
+        why = "、".join(f"{ph.CAUSES[c]} {k} か所" for c, k in sorted(count.items(), key=lambda x: -x[1]))
+        self.reason.setText(f"{g.id} は台 {g.angle:.0f}° から撮ります。{n} か所がまとめて見えるからです"
+                            f"（面積の {g.seen * 100:.0f}% が見える見込み）。\n抜けた原因：{why}。")
 
     def mark(self):
-        if self.stale():
-            return
-        on, cur = self.picked(), self.list.currentRow()
-        seen = dict(zip(on, self.plan["seen"])) if self.plan else {}
-        rest = [h.points for k, h in enumerate(self.holes) if k not in on]
-        tip = [cur] if cur in seen else on[:3]
-        groups = [("move", np.concatenate(rest) if rest else np.zeros((0, 3)), []),
-                  ("add", np.concatenate([self.holes[k].points for k in on]) if on else np.zeros((0, 3)),
-                   [(self.holes[k].center, f"{self.holes[k].id}：ここを撮る\n見える見込み {seen[k] * 100:.0f}%") for k in tip if k in seen])]
-        if cur >= 0 and cur not in on:
-            h = self.holes[cur]
-            groups.append(("remove", h.points, [(h.center, f"{h.id}\n約 {h.area_mm2:.0f} mm²")]))
-        order = on + [k for k in range(len(self.holes)) if k not in on]
-        tags = [(self.holes[k].center, None, self.holes[k].id, k in on) for k in order]
-        self.main.view3d.set_preview(groups, f"穴 {len(self.holes)} か所、選んだのは {len(on)} か所{self.more}", tags, self.sight)
+        """Ticked holes green, the group looked at pink, the others only faintly."""
+        cur, one = self.current()
+        green, pink, faint, tags, tip = [], [], [], [], []
+        for top, g, on in self.rows():
+            if g.kind == "scan":
+                big = max(g.holes, key=lambda h: h.area_mm2)
+                (tags.insert if g is cur else lambda _, t: tags.append(t))(0, (big.center, None, g.id, True))
+            for k, h in enumerate(g.holes):
+                (green if k in on else pink if g is cur else faint).append(h.points)
+                if g is cur and (top.isExpanded() or k == one):
+                    tags.append((h.center, None, h.id, k == one))
+                if g is cur and k == one:
+                    tip = [(h.center, f"{h.id}　約 {h.area_mm2:.0f} mm²" + (f"\n{ph.CAUSES[h.cause]}" if h.cause else ""))]
+
+        def join(x):
+            return np.concatenate(x) if x else np.zeros((0, 3))
+        n = sum(g.kind == "scan" for _, g, _ in self.rows())
+        self.main.view3d.set_preview([((150, 155, 165), join(faint), []), ("remove", join(pink), []), ("add", join(green), tip)],
+                                     f"穴を {n} グループにまとめました" if n else "", tags, self.sight)
 
     def sight(self, P, eye):
         """A tag sits in the opening, a little in front of whatever is behind it."""
         return ph.in_sight(self.src.mesh, P + 2 * (eye - P) / np.linalg.norm(eye - P, axis=1, keepdims=True), eye, self.scene)
 
     def chosen(self):
-        items = [self.scans.item(i) for i in range(self.scans.count())]
-        return [it.data(Qt.UserRole) for it in items if it.checkState() == Qt.Checked]
+        return [s for _, g, on in self.rows() if on for s in self.scans(g, on)]
 
     def update_total(self):
-        todo, on = self.chosen(), self.picked()
-        if not on:
-            self.result.setText("撮りたい穴を選んでください。" if self.holes else "穴は見つかりませんでした。気になる所は「囲んで足す」で選べます。")
-        elif not self.plan["scans"]:
-            self.result.setText("台を回しても、ここが見える向きは見つかりませんでした。物の置き方を変えると見えるかもしれません。")
-        else:
-            low = [self.holes[k].id for k, s in zip(on, self.plan["seen"]) if s < 0.3]
-            self.result.setText(f"{len(todo)} 回、{fmt_time(sum(map(mg_seconds, todo)))}。物は動かさないでください。"
-                                + (f"\n{'、'.join(low)} は奥まっていて、あまり見えません。" if low else ""))
+        todo = self.chosen()
+        small = f"{self.MIN_MM2:.0f} mm² より小さい穴 {self.small} か所は、一覧に出していません。" if self.small else ""
+        self.result.setText((f"選んだ分で {fmt_time(sum(map(mg_seconds, todo)))}。物は動かさないでください。" if todo
+                             else "撮るグループを選んでください。") + small)
         self.b_go.setEnabled(bool(todo) and not self.main.busy)
 
     def go(self):
         if self.stale():
-            return self.replan()
+            return self.changed()
         if self.main.do_rescan(self.src, self.chosen(), mg.BAND_DEG, 0.25):
             self.close()
 

@@ -752,11 +752,12 @@ class Main(QMainWindow):
         say("ポリゴンメッシュを作っています…")
         mesh = mg.mesh_points(Q, M, depth=9)
         say("選んだ理由をまとめています…")
-        patches, of = ph.explain(Q, M, rep.pop("trace"), names)
+        trace = rep.pop("trace")
+        patches, of = ph.explain(Q, M, trace, names)
         parts = tuple(zip(names, (c for _, c in parts)))
         return {"kind": "solid", "hide": hide, "rep": rep, "obj": Obj(
             f"立体：{names[0]}" + (f" ＋{len(parts) - 1}" if len(parts) > 1 else ""), mesh=mesh, parts=parts,
-            why=Why(patches, Q, of, tuple(names)), info="重ねたスキャン：" + "、".join(names))}
+            why=Why(patches, Q, of, tuple(names), trace), info="重ねたスキャン：" + "、".join(names))}
 
     def open_solid_dialog(self, attr, cls):
         o = self.doc.cur
